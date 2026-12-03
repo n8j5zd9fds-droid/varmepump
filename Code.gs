@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.7.4';
+const APP_VERSION = '1.7.5';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -1131,29 +1131,38 @@ function triggerInfo_() {
 function github_(path, optional) {
   const cfg = cfg_();
   if (!cfg.githubRepo) throw new Error('Ange GitHub-repo under Uppdatering först');
-  const url = 'https://api.github.com/repos/' + cfg.githubRepo + '/contents/' + path +
-    '?ref=' + encodeURIComponent(cfg.githubBranch || 'main');
-  const headers = { Accept: 'application/vnd.github.raw', 'User-Agent': 'varmepump-app' };
+  const branch = cfg.githubBranch || 'main';
   const tok = props_().getProperty('GITHUB_TOKEN');
-  if (tok) headers.Authorization = 'Bearer ' + tok;
-  let r;
-  try {
-    r = UrlFetchApp.fetch(url, { headers: headers, muteHttpExceptions: true });
-    if (tok && r.getResponseCode() === 401) {
-      // Ogiltig token (t.ex. ett lösenord som Safari fyllt i). Publika repon fungerar utan.
-      delete headers.Authorization;
-      r = UrlFetchApp.fetch(url, { headers: headers, muteHttpExceptions: true });
-      log_('GitHub nekade den sparade token – hämtade utan. Ta bort token under Uppdatering.', 'auto');
+  const tries = [];
+  // Publika repon: raw.githubusercontent.com i första hand. GitHubs API tillåter bara 60 anrop/timme
+  // utan token per IP-adress, och Googles servrar delas av många, så API:t svarar ofta 403.
+  const raw = 'https://raw.githubusercontent.com/' + cfg.githubRepo + '/' + encodeURIComponent(branch) + '/' + path +
+    '?t=' + Date.now();
+  const api = 'https://api.github.com/repos/' + cfg.githubRepo + '/contents/' + path + '?ref=' + encodeURIComponent(branch);
+  const apiHeaders = { Accept: 'application/vnd.github.raw', 'User-Agent': 'varmepump-app' };
+  if (tok) tries.push({ url: api, headers: Object.assign({ Authorization: 'Bearer ' + tok }, apiHeaders), tok: true });
+  tries.push({ url: raw, headers: { 'User-Agent': 'varmepump-app', 'Cache-Control': 'no-cache' } });
+  tries.push({ url: api, headers: apiHeaders });
+  let codes = [], lastErr = null;
+  for (let i = 0; i < tries.length; i++) {
+    let r;
+    try { r = UrlFetchApp.fetch(tries[i].url, { headers: tries[i].headers, muteHttpExceptions: true }); }
+    catch (e) { lastErr = e; continue; }
+    const code = r.getResponseCode();
+    if (code < 300) {
+      if (tries[i].tok === undefined && tok && i > 0 && codes[0] === 401)
+        log_('GitHub nekade den sparade token – hämtade utan. Ta bort token under Uppdatering.', 'auto');
+      return r.getContentText();
     }
+    codes.push(code);
   }
-  catch (e) { throw new Error('Kunde inte nå GitHub: ' + cleanErr_(e)); }
-  const code = r.getResponseCode();
-  if (code === 404) {
+  if (!codes.length && lastErr) throw new Error('Kunde inte nå GitHub: ' + cleanErr_(lastErr));
+  if (codes.every(function (c) { return c === 404; })) {
     if (optional) return null;
-    throw new Error('Hittade inte ' + path + ' i ' + cfg.githubRepo + ' (gren ' + cfg.githubBranch + '). Är repot privat? Lägg då till en GitHub-token.');
+    throw new Error('Hittade inte ' + path + ' i ' + cfg.githubRepo + ' (gren ' + branch + '). Är repot privat? Lägg då till en GitHub-token.');
   }
-  if (code >= 300) throw new Error('GitHub svarade ' + code);
-  return r.getContentText();
+  if (optional && codes.indexOf(404) >= 0) return null;
+  throw new Error('GitHub svarade ' + codes.join(' / ') + '. Försök igen om en stund.');
 }
 
 function versionOf_(src) {
