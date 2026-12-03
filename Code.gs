@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -30,6 +30,8 @@ const DEFAULT_CFG = {
   overrideHours: 3,        // paus efter manuell ändring
   coldBoost: 2,            // "Jag fryser": så här många grader extra
   coldHours: 2,            // "Jag fryser": så här länge
+  hotDrop: 2,              // "Jag svettas": så här många grader lägre
+  hotHours: 2,             // "Jag svettas": så här länge
   respectExternal: true,   // pausa om någon ändrar med fjärrkontroll/Sensibo-appen
   githubRepo: '',          // ägare/repo
   githubBranch: 'main'
@@ -672,11 +674,11 @@ function runAutomation_(who) {
         const p0 = getPod_(cfg.podId, true);
         const sent = applyAc_(cfg.podId, p0.acState || {}, prev);
         st.lastApplied = sent.on ? { on: true, mode: sent.mode, targetTemperature: sent.targetTemperature } : { on: false };
-        msg = '"Jag fryser" är slut – tillbaka till ' + describeAc_(sent);
+        msg = '"' + QUICK_TXT_[st.coldDir || 'cold'] + '" är slut – tillbaka till ' + describeAc_(sent);
         log_(msg, who);
         return msg;
       }
-      log_('"Jag fryser" är slut – automatiken tar över igen', who);
+      log_('"' + QUICK_TXT_[st.coldDir || 'cold'] + '" är slut – automatiken tar över igen', who);
     }
 
     if (!cold && cfg.mode === 'manual') { msg = 'Manuellt läge – automatiken väntar'; return msg; }
@@ -720,15 +722,21 @@ function runAutomation_(who) {
   }
 }
 
-/** "Jag fryser": höjer temperaturen tillfälligt oavsett elpris och läge. */
+const QUICK_TXT_ = { cold: 'Jag fryser', hot: 'Jag svettas' };
+
+/**
+ * "Jag fryser" höjer och "Jag svettas" sänker temperaturen tillfälligt, oavsett elpris.
+ * Utgår från grundtemperaturen, eller från elprisplanen om den redan ligger åt rätt håll.
+ */
 function coldDesired_(cfg, pc, st, now) {
   const caps = getJson_('caps', {});
+  const hot = st.coldDir === 'hot';
   const base = desired_(cfg, pc, now);
-  let t = cfg.comfort;
-  if (cfg.mode === 'smart' && base && base.ac.targetTemperature !== undefined) t = Math.max(t, base.ac.targetTemperature);
+  const bt = cfg.mode === 'smart' && base && base.ac.targetTemperature !== undefined ? base.ac.targetTemperature : cfg.comfort;
+  const t = hot ? Math.min(cfg.comfort, bt) - cfg.hotDrop : Math.max(cfg.comfort, bt) + cfg.coldBoost;
   return {
-    ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, t + cfg.coldBoost) },
-    why: 'Jag fryser (till ' + fmtTime_(st.coldUntil) + ')'
+    ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, t) },
+    why: QUICK_TXT_[hot ? 'hot' : 'cold'] + ' (till ' + fmtTime_(st.coldUntil) + ')'
   };
 }
 
@@ -738,18 +746,29 @@ function cold_(p, user) {
     if (!isConfigured_(cfg)) throw new Error('Ingen pump vald');
     const st = getJson_('state', {});
     const now = Date.now();
+    const dir = p.dir === 'hot' ? 'hot' : 'cold';
+    const active = st.coldUntil > now;
     if (p.on) {
-      if (cfg.mode === 'manual' && !(st.coldUntil > now)) {
+      const heat = cfg.pumpMode !== 'cool';
+      if (dir === 'hot' && heat && !active) {
+        const ac0 = getPod_(cfg.podId, true).acState || {};
+        if (cfg.mode === 'off' || (cfg.mode === 'manual' && !ac0.on)) throw new Error('Pumpen är redan avstängd – den värmer inte.');
+      }
+      if (cfg.mode === 'manual' && !active) {
         const ac = getPod_(cfg.podId, true).acState || {};
         st.coldPrev = ac.on ? { on: true, mode: ac.mode, targetTemperature: ac.targetTemperature, fanLevel: ac.fanLevel } : { on: false };
       }
-      st.coldUntil = now + cfg.coldHours * 3600 * 1000;
+      const hours = dir === 'hot' ? cfg.hotHours : cfg.coldHours;
+      // Samma knapp igen förlänger; byte av riktning startar om tiden.
+      const from = active && st.coldDir === dir ? st.coldUntil : now;
+      st.coldUntil = Math.min(from + hours * 3600 * 1000, now + 12 * 3600 * 1000);
+      st.coldDir = dir;
       st.overrideUntil = 0;
-      log_('Jag fryser! +' + cfg.coldBoost + '° till ' + fmtTime_(st.coldUntil), user.n);
+      log_(QUICK_TXT_[dir] + '! ' + (dir === 'hot' ? '−' + cfg.hotDrop : '+' + cfg.coldBoost) + '° till ' + fmtTime_(st.coldUntil), user.n);
     } else {
-      if (!(st.coldUntil > now)) return 'Inte aktivt';
+      if (!active) return 'Inte aktivt';
       st.coldUntil = 1; // räknas som slut vid nästa körning
-      log_('"Jag fryser" avbrutet', user.n);
+      log_('"' + QUICK_TXT_[st.coldDir || 'cold'] + '" avbrutet', user.n);
     }
     st.lastApplied = null;
     setJson_('state', st);
@@ -829,7 +848,7 @@ function status_(user) {
     keys: { sensibo: hasProp_('SENSIBO_KEY'), tibber: hasProp_('TIBBER_TOKEN'), github: hasProp_('GITHUB_TOKEN') },
     cfg: cfg,
     caps: getJson_('caps', {}),
-    state: { overrideUntil: st.overrideUntil || 0, coldUntil: st.coldUntil > now ? st.coldUntil : 0, lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' },
+    state: { overrideUntil: st.overrideUntil || 0, coldUntil: st.coldUntil > now ? st.coldUntil : 0, coldDir: st.coldDir || 'cold', lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' },
     pod: null, podErr: '', plan: [], len: 3600000, priceErr: '', now: null, desired: null
   };
   if (out.configured) {
@@ -863,6 +882,8 @@ function saveSettings_(p, user) {
     if (p.lowerOnlyAbove !== undefined) c.lowerOnlyAbove = num_(p.lowerOnlyAbove, 0, 2000, 0);
     if (p.coldBoost !== undefined) c.coldBoost = num_(p.coldBoost, 0.5, 5, DEFAULT_CFG.coldBoost);
     if (p.coldHours !== undefined) c.coldHours = num_(p.coldHours, 0.5, 8, DEFAULT_CFG.coldHours);
+    if (p.hotDrop !== undefined) c.hotDrop = num_(p.hotDrop, 0.5, 5, DEFAULT_CFG.hotDrop);
+    if (p.hotHours !== undefined) c.hotHours = num_(p.hotHours, 0.5, 8, DEFAULT_CFG.hotHours);
     if (p.overrideHours !== undefined) c.overrideHours = num_(p.overrideHours, 0, 24, DEFAULT_CFG.overrideHours);
     if (p.respectExternal !== undefined) c.respectExternal = !!p.respectExternal;
     if (p.pumpMode !== undefined) {
@@ -1113,10 +1134,15 @@ a{color:var(--acc)}
 .spin{display:inline-block;width:18px;height:18px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:s .7s linear infinite;vertical-align:-3px}
 @keyframes s{to{transform:rotate(360deg)}}
 .center{text-align:center;padding:60px 0;color:var(--mut)}
-.coldbtn{display:flex;align-items:center;gap:10px;width:100%;margin:0 0 14px;background:#2563eb;color:#fff;font-size:18px;min-height:56px;border-radius:var(--r)}
-.coldbtn svg{width:24px;height:24px;flex:0 0 auto}.coldbtn span{margin-left:auto;font-size:14px;font-weight:500;opacity:.9}
-.card.cold{background:#2563eb;color:#fff}.card.cold button{white-space:nowrap;padding:10px 14px}.card.cold .mut{color:#dbeafe}.card.cold button.sec{background:rgba(255,255,255,.2);color:#fff}.card.cold button.danger{color:#fff;border-color:rgba(255,255,255,.5)}
-@media (prefers-color-scheme:dark){.coldbtn,.card.cold{background:#1d4ed8}}
+.quick{display:flex;gap:10px;margin:0 0 14px}.quick>*{flex:1}
+.qbtn{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;color:#fff;font-size:17px;min-height:76px;border-radius:var(--r);padding:12px 14px}
+.qbtn svg{width:24px;height:24px}.qbtn span{font-size:13px;font-weight:500;opacity:.9}
+.qbtn.cold,.card.qcold{background:#2563eb}.qbtn.hot,.card.qhot{background:#ea580c}
+.card.qcold,.card.qhot{color:#fff}.card.qcold button,.card.qhot button{white-space:nowrap;padding:10px 14px;color:#fff}
+.card.qcold .mut,.card.qhot .mut{color:rgba(255,255,255,.85)}
+.card.qcold button.sec,.card.qhot button.sec{background:rgba(255,255,255,.2)}
+.card.qcold button.danger,.card.qhot button.danger{border-color:rgba(255,255,255,.5)}
+@media (prefers-color-scheme:dark){.qbtn.cold,.card.qcold{background:#1d4ed8}.qbtn.hot,.card.qhot{background:#c2410c}}
 </style>
 </head>
 <body>
@@ -1265,13 +1291,17 @@ function viewHome() {
     '<div style="text-align:right"><div style="font-size:20px;font-weight:700">' + (ac.on ? esc(MODES[ac.mode] || ac.mode) + ' ' + deg(ac.targetTemperature) + '°' : 'Av') + '</div>' +
     '<div class="mut">Pumpen just nu</div></div></div></div>';
 
-  if (st.state.coldUntil > Date.now()) {
-    h += '<div class="card cold"><div class="row between"><div><b>Jag fryser</b><div class="mut">' + esc(st.desired ? st.desired.text : '') + ' till ' + fmtT(st.state.coldUntil) + '</div></div>' +
-      '<button class="sec" style="flex:0" onclick="cold(true, this)">+' + deg(c.coldHours) + ' h</button>' +
-      '<button class="danger" style="flex:0;margin:0" onclick="cold(false, this)">Avbryt</button></div></div>';
-  } else {
-    h += '<button class="coldbtn" onclick="cold(true, this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v20M4.9 6l14.2 12M19.1 6L4.9 18M9 3.5l3 2.5 3-2.5M9 20.5l3-2.5 3 2.5"/></svg>Jag fryser<span>+' + deg(c.coldBoost) + '° i ' + deg(c.coldHours) + ' h</span></button>';
+  var qa = st.state.coldUntil > Date.now(), qd = st.state.coldDir;
+  if (qa) {
+    var hot = qd === 'hot';
+    h += '<div class="card ' + (hot ? 'qhot' : 'qcold') + '"><div class="row between"><div><b>' + (hot ? 'Jag svettas' : 'Jag fryser') + '</b><div class="mut">' + esc(st.desired ? st.desired.text : '') + ' till ' + fmtT(st.state.coldUntil) + '</div></div>' +
+      '<button class="sec" style="flex:0" onclick="quick(\'' + qd + '\', true, this)">+' + deg(hot ? c.hotHours : c.coldHours) + ' h</button>' +
+      '<button class="danger" style="flex:0;margin:0" onclick="quick(\'' + qd + '\', false, this)">Avbryt</button></div></div>';
   }
+  h += '<div class="quick">' +
+    (qa && qd === 'cold' ? '' : '<button class="qbtn cold" onclick="quick(\'cold\', true, this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v20M4.9 6l14.2 12M19.1 6L4.9 18M9 3.5l3 2.5 3-2.5M9 20.5l3-2.5 3 2.5"/></svg>Jag fryser<span>+' + deg(c.coldBoost) + '° i ' + deg(c.coldHours) + ' h</span></button>') +
+    (qa && qd === 'hot' ? '' : '<button class="qbtn hot" onclick="quick(\'hot\', true, this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Jag svettas<span>−' + deg(c.hotDrop) + '° i ' + deg(c.hotHours) + ' h</span></button>') +
+    '</div>';
 
   if (st.state.overrideUntil > Date.now() && c.mode !== 'manual' && !(st.state.coldUntil > Date.now())) {
     h += '<div class="banner">Automatiken är pausad till ' + fmtT(st.state.overrideUntil) + ' efter en manuell ändring.' +
@@ -1305,8 +1335,8 @@ function modeHelp(c) {
   return 'Pumpen hålls avstängd.';
 }
 
-function cold(on, btn) {
-  busy(btn, call('cold', { on: on }), on ? 'Värmen höjs' : 'Avbrutet').then(function () { refresh(); });
+function quick(dir, on, btn) {
+  busy(btn, call('cold', { dir: dir, on: on }), on ? (dir === 'hot' ? 'Temperaturen sänks' : 'Temperaturen höjs') : 'Avbrutet').then(function () { refresh(); });
 }
 
 function setMode(m, btn) {
@@ -1409,6 +1439,8 @@ function viewSettings() {
     numField('s_loa', 'Sänk bara om priset är över (öre/kWh, 0 = alltid)', c.lowerOnlyAbove, 1) +
     numField('s_cb', '"Jag fryser": höj så här mycket (°C)', c.coldBoost) +
     numField('s_chr', '"Jag fryser": så här länge (timmar)', c.coldHours) +
+    numField('s_hd', '"Jag svettas": sänk så här mycket (°C)', c.hotDrop) +
+    numField('s_hh', '"Jag svettas": så här länge (timmar)', c.hotHours) +
     numField('s_oh', 'Paus efter manuell ändring (timmar, 0 = ingen)', c.overrideHours, 1) +
     '<div class="chk"><input type="checkbox" id="s_re"' + (c.respectExternal ? ' checked' : '') + '><span>Pausa även när någon ändrar med fjärrkontrollen eller Sensibo-appen</span></div>' +
     '<button class="full" onclick="saveSettings(this)">Spara</button></div>';
@@ -1468,7 +1500,7 @@ function saveSettings(btn) {
   busy(btn, call('saveSettings', {
     pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'),
     awayTemp: val('s_away'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
-    coldBoost: val('s_cb'), coldHours: val('s_chr'), overrideHours: val('s_oh'), respectExternal: $('s_re').checked
+    coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), overrideHours: val('s_oh'), respectExternal: $('s_re').checked
   }), 'Sparat').then(function () { refresh(); });
 }
 function changePw(btn) {
