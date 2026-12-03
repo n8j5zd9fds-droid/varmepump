@@ -7,26 +7,30 @@ Körs gratis i Google Apps Script. All kod ligger i `Code.gs`.
 
 Använd Chrome på telefonen och välj **⋮ → Datorversion** på script.google.com, annars går redigeraren inte att använda.
 
-1. **Slå på Apps Script API** (krävs för Uppdatera-knappen):
-   öppna <https://script.google.com/home/usersettings> och slå på *Google Apps Script API*.
-2. **Skapa projektet:** gå till <https://script.google.com> → *Nytt projekt*. Döp det till t.ex. *Värmepumpen*.
-3. **Klistra in koden:** öppna `Code.gs` här i repot → *Raw* → markera allt → kopiera. Ersätt allt i `Code.gs` i redigeraren och spara.
-4. **Manifestet (bara första gången):** *Projektinställningar* (kugghjulet) → kryssa i
+1. **Skapa projektet:** gå till <https://script.google.com> → *Nytt projekt*. Döp det till t.ex. *Värmepumpen*.
+2. **Klistra in koden:** öppna `Code.gs` här i repot → *Raw* → markera allt → kopiera. Ersätt allt i `Code.gs` i redigeraren och spara.
+3. **Manifestet (bara första gången):** *Projektinställningar* (kugghjulet) → kryssa i
    *Visa manifestfilen "appsscript.json" i redigeraren*. Öppna `appsscript.json` i redigeraren
    och ersätt innehållet med [`appsscript.json`](appsscript.json) från repot. Spara.
-   (Det behövs för att appen ska få uppdatera sig själv. Senare uppdateringar tar med manifestet automatiskt.)
-5. **Kör setup:** välj funktionen `setup` i listan överst → *Kör* → godkänn behörigheterna
+   (Det ger appen behörighet att skicka mejl, hämta data och skapa triggers.)
+4. **Kör setup:** välj funktionen `setup` i listan överst → *Kör* → godkänn behörigheterna
    (*Avancerat → Gå till Värmepumpen (osäker)* – det är ditt eget skript).
    Körningsloggen visar din **installationskod**. Skriv upp den.
-6. **Implementera:** *Implementera → Ny implementering* → typ *Webbapp* →
+5. **Implementera:** *Implementera → Ny implementering* → typ *Webbapp* →
    *Kör som: Jag*, *Vem har åtkomst: Alla* → *Implementera*. Kopiera webbappens adress (slutar på `/exec`).
    Vid manuell uppdatering senare: *Implementera → Hantera implementeringar* → pennan → *Ny version* → *Implementera*
    (inte *Ny implementering* – då byter appen adress).
-7. **Öppna adressen** i telefonen och lägg den gärna på hemskärmen.
+6. **Öppna adressen** i telefonen och lägg den gärna på hemskärmen.
    Skapa ditt konto med installationskoden. Guiden tar dig sedan igenom:
    Sensibo-nyckel → välj pump → Tibber-token → välj hem → temperaturer → Starta.
-8. **Uppdateringar:** appen hämtar nya versioner från `n8j5zd9fds-droid/varmepump` (förvalt, kan ändras
-   under *Inställningar → Uppdatering*). Tryck på **Sök efter uppdatering → Uppdatera nu**.
+7. **Uppdateringar:** appen kollar varje natt om det finns en ny version på GitHub
+   (repot är förifyllt under *Inställningar → Uppdatering*). Finns det en visas en ruta på startsidan.
+   Tryck *Visa hur du uppdaterar* – appen visar en kort guide och knappen **Kopiera koden**:
+   klistra in i `Kod.gs`, spara och välj *Implementera → Hantera implementeringar → pennan → Ny version*.
+   Har behörigheterna ändrats visar guiden också knappen *Kopiera manifestet* och ber dig köra `setup`.
+
+   > Automatisk uppdatering via Apps Script API kräver behörighet till skriptets Google Cloud-projekt,
+   > vilket vanliga Gmail-konton inte har för standardprojektet. Därför är den manuella vägen förvald.
 
 ## Hur elprisstyrningen fungerar
 

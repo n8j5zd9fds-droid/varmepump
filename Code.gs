@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.7.6';
+const APP_VERSION = '1.8.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -108,6 +108,7 @@ function dailyCleanup() {
       (st.lastTick ? Utilities.formatDate(new Date(st.lastTick), TZ, 'd/M HH:mm') : 'start') +
       '. Triggers har återskapats automatiskt. Kontrollera att appen fungerar.');
   }
+  if (cfg.githubRepo) dailyUpdateCheck_();
 }
 
 /** Enda API:t som webbläsaren anropar. */
@@ -1023,7 +1024,11 @@ function status_(user, p) {
   }
   const d = !out.configured ? null : (st.coldUntil > now ? coldDesired_(cfg, pc, st, now) : desired_(cfg, pc, now));
   if (d) out.desired = { text: describeAc_(d.ac), why: d.why };
-  if (user.a) out.triggers = triggerInfo_();
+  if (user.a) {
+    out.triggers = triggerInfo_();
+    const latest = getJson_('latest', null);
+    if (latest && cmpVer_(latest.v, APP_VERSION) > 0) out.newVersion = latest.v;
+  }
   return out;
 }
 
@@ -1170,10 +1175,52 @@ function versionOf_(src) {
   return m ? m[1] : '?';
 }
 
+/** Behörigheterna i appsscript.json för den här versionen. Ändras de måste manifestet också bytas. */
+const SCOPES_ = [
+  'https://www.googleapis.com/auth/script.external_request',
+  'https://www.googleapis.com/auth/script.scriptapp',
+  'https://www.googleapis.com/auth/script.projects',
+  'https://www.googleapis.com/auth/script.deployments',
+  'https://www.googleapis.com/auth/script.send_mail'
+];
+
+/** 1 om a är nyare än b, -1 om äldre, 0 om samma. */
+function cmpVer_(a, b) {
+  const x = String(a).split('.'), y = String(b).split('.');
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (parseInt(x[i], 10) || 0) - (parseInt(y[i], 10) || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/** Hämtar senaste versionen och koden (för kopiering). Kontrollerar också om manifestet ändrats. */
 function checkUpdate_() {
   const src = github_('Code.gs');
   const remote = versionOf_(src);
-  return { current: APP_VERSION, remote: remote, newer: remote !== APP_VERSION };
+  const newer = cmpVer_(remote, APP_VERSION) > 0;
+  props_().setProperty('latest', JSON.stringify({ v: remote, at: Date.now() }));
+  const out = { current: APP_VERSION, remote: remote, newer: newer, url: ScriptApp.getService().getUrl() || '' };
+  if (newer) {
+    out.src = src;
+    let man = null;
+    try { man = github_('appsscript.json', true); } catch (e) { man = null; }
+    if (man) {
+      try {
+        const sc = (JSON.parse(man).oauthScopes || []).slice().sort().join(' ');
+        if (sc !== SCOPES_.slice().sort().join(' ')) out.manifest = man;
+      } catch (e) { /* trasigt manifest i repot – hoppa över */ }
+    }
+  }
+  return out;
+}
+
+/** Nattlig koll om det finns en ny version (ett anrop per dygn). */
+function dailyUpdateCheck_() {
+  try {
+    const v = versionOf_(github_('Code.gs'));
+    if (v !== '?') props_().setProperty('latest', JSON.stringify({ v: v, at: Date.now() }));
+  } catch (e) { /* GitHub nere – försök igen i morgon */ }
 }
 
 function gas_(method, path, body) {
@@ -1311,6 +1358,9 @@ button:disabled{opacity:.5}
 .pill{display:inline-block;padding:3px 10px;border-radius:99px;font-size:13px;font-weight:600}
 .pc{background:rgba(22,163,74,.15);color:var(--cheap)}.pn{background:rgba(148,163,184,.2);color:var(--mut)}.pe{background:rgba(220,38,38,.13);color:var(--exp)}
 .banner{background:var(--warnbg);color:var(--warn);border-radius:12px;padding:12px;margin:0 0 14px;font-size:15px}
+.banner.upd a{color:inherit;font-weight:600}
+.updguide ol{padding-left:22px;margin:6px 0 12px}.updguide li{margin:6px 0}
+.copysrc{height:70px;margin-top:10px;font:12px ui-monospace,Menlo,monospace}
 .err{color:var(--err);font-size:14px;margin-top:8px}
 .stepper{display:flex;align-items:center;gap:12px}.stepper button{width:56px;font-size:24px;padding:6px}
 .stepper .val{flex:1;text-align:center;font-size:32px;font-weight:700}
@@ -1493,6 +1543,8 @@ function viewHome() {
   var ac = pod ? pod.acState : {};
   h += '<div class="row between"><h1>' + esc((pod && pod.room) || c.podName) + '</h1>' +
     '<button class="ghost" style="flex:0" onclick="refresh(this)">Uppdatera</button></div>';
+  if (st.newVersion) h += '<div class="banner upd">Version ' + esc(st.newVersion) + ' finns. ' +
+    '<a href="#" onclick="showUpd();return false">Visa hur du uppdaterar</a></div>';
   if (st.podErr) h += '<div class="banner">' + esc(st.podErr) + '</div>';
   if (pod && !pod.alive) h += '<div class="banner">Sensibo-enheten verkar vara offline.</div>';
   h += '<div class="card"><div class="row between"><div><div class="big">' + deg(pod && pod.temp) + '°</div>' +
@@ -1819,15 +1871,15 @@ function viewSettings() {
       '<div class="chk"><input type="checkbox" id="nu_a"><span>Administratör (kan ändra nycklar, användare och uppdatera)</span></div>' +
       '<button class="sec full" onclick="addUser(this)">Lägg till användare</button></div>';
 
-    h += '<div class="card"><h2>Uppdatering</h2><p class="mut">Installerad version: <b>' + esc(st.version) + '</b></p>' +
+    h += '<div class="card" id="updcard"><h2>Uppdatering</h2><p class="mut">Installerad version: <b>' + esc(st.version) + '</b></p>' +
       '<label>GitHub-repo (ägare/repo)</label><input id="g_repo" autocapitalize="none" placeholder="n8j5zd9fds-droid/varmepump" value="' + esc(c.githubRepo) + '">' +
       '<label>Gren</label><input id="g_br" autocapitalize="none" value="' + esc(c.githubBranch) + '">' +
       '<label>GitHub-token (bara om repot är privat) ' + (st.keys.github ? '– sparad ✓' : '') + '</label>' +
       '<input id="g_tok" name="gh-token-field" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" style="-webkit-text-security:disc" placeholder="' + (st.keys.github ? 'Lämna tomt för att behålla' : 'Behövs inte för publikt repo') + '">' +
       (st.keys.github ? '<button class="danger full" onclick="busy(this, call(\'setKey\', { which: \'github\', value: \'\' }), \'Token borttagen\').then(function(){refresh()})">Ta bort sparad token</button>' : '') +
       '<button class="sec full" onclick="saveRepo(this)">Spara repo</button>' +
-      '<div id="upd"></div>' +
-      '<button class="full" onclick="checkUpd(this)">Sök efter uppdatering</button></div>';
+      '<div id="upd">' + updHtml() + '</div>' +
+      (S.upd && S.upd.newer ? '' : '<button class="full" onclick="checkUpd(this)">Sök efter uppdatering</button>') + '</div>';
 
     h += '<div class="card"><h2>Varningar via mejl</h2>' +
       '<p class="mut">Du får mejl om Sensibo slutar svara, elpriset saknas länge, det blir för kallt inne eller automatiken stannar. Och ett nytt mejl när det är löst.</p>' +
@@ -1893,55 +1945,66 @@ function saveRepo(btn) {
   busy(btn, p, 'Sparat').then(function () { refresh(); });
 }
 function checkUpd(btn) {
+  S.upd = null;
   busy(btn, call('checkUpdate')).then(function (r) {
-    $('upd').innerHTML = '<p>Version på GitHub: <b>' + esc(r.remote) + '</b>' + (r.newer ? '' : ' (samma som installerad)') + '</p>' +
-      '<button class="full" onclick="doUpd(this)">' + (r.newer ? 'Uppdatera nu' : 'Installera om ändå') + '</button>';
+    S.upd = r;
+    if (!r.newer) S.st.newVersion = '';
+    draw();
   }).catch(function (e) { $('upd').innerHTML = errHtml(e.message); });
+}
+/* Från startsidans banner: gå till Inställningar och hämta den nya koden direkt. */
+function showUpd() {
+  S.tab = 'settings'; draw();
+  setTimeout(function () {
+    var c = $('updcard'); if (c) c.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!(S.upd && S.upd.newer)) { var b = c && c.querySelector('button.full:last-child'); checkUpd(b); }
+  }, 50);
+}
+/* Steg-för-steg-guide för att klistra in den nya versionen. */
+function updHtml() {
+  var r = S.upd;
+  if (!r) return '';
+  if (!r.newer) return '<p>Du har senaste versionen (' + esc(r.current) + ').</p>';
+  var n = 1, h = '<div class="updguide"><h2 style="margin-top:14px">Uppdatera till ' + esc(r.remote) + '</h2><ol>';
+  h += '<li><b>Kopiera koden</b> med knappen här under.</li>';
+  h += '<li>Öppna <a href="https://script.google.com/home" target="_blank">script.google.com</a> (i datorläge), projektet <b>Värmepumpen</b> och filen <b>Kod.gs</b>.</li>';
+  h += '<li>Tryck i koden, välj <b>Markera alla</b> och sedan <b>Klistra in</b>. Spara med disketten.</li>';
+  if (r.manifest) h += '<li><b>Behörigheterna har ändrats:</b> kopiera manifestet med den andra knappen, öppna <b>appsscript.json</b>, markera allt, klistra in och spara. Välj sedan <b>Kod.gs</b>, funktionen <b>setup</b>, tryck <b>Kör</b> och godkänn.</li>';
+  h += '<li><b>Implementera → Hantera implementeringar</b> → pennan → Version: <b>Ny version</b> → <b>Implementera</b>. (Inte Ny implementering – då byter appen adress.)</li>';
+  h += '<li>Kom tillbaka hit och tryck <b>Ladda om appen</b>.</li></ol>';
+  h += '<button class="full" onclick="copyText(\'newcode\', this, \'Kopiera koden\')">Kopiera koden</button>';
+  if (r.manifest) h += '<button class="sec full" onclick="copyText(\'newman\', this, \'Kopiera manifestet\')">Kopiera manifestet</button>';
+  h += '<a href="' + esc(r.url || '') + '" target="_top"><button class="sec full">Ladda om appen</button></a>';
+  h += '<textarea id="newcode" readonly spellcheck="false" class="copysrc">' + esc(r.src) + '</textarea>';
+  if (r.manifest) h += '<textarea id="newman" readonly spellcheck="false" class="copysrc">' + esc(r.manifest) + '</textarea>';
+  h += '<p class="mut small">Fungerar inte kopieringen: tryck i rutan, välj Markera alla och Kopiera.</p></div>';
+  return h;
+}
+/* Kopierar en textrutas innehåll. execCommand först (fungerar i Safari inne i appens ram), sedan Clipboard API. */
+function copyText(id, btn, label) {
+  var ta = $(id);
+  function ok() { btn.textContent = 'Kopierat ✓ (' + Math.round(ta.value.length / 1000) + ' kB)'; setTimeout(function () { btn.textContent = label; }, 4000); }
+  function manual() { ta.focus(); ta.setSelectionRange(0, ta.value.length); btn.textContent = 'Markerat – tryck Kopiera i menyn'; }
+  var done = false;
+  try {
+    ta.readOnly = false;
+    ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length);
+    done = document.execCommand('copy');
+  } catch (e) { done = false; }
+  ta.readOnly = true; ta.blur();
+  try { window.getSelection().removeAllRanges(); } catch (e) {}
+  if (done) return ok();
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ta.value).then(ok, manual);
+  else manual();
 }
 /* Visar felet med radbrytningar och klickbara länkar (t.ex. Googles länk till Cloud-projektet). */
 function errHtml(msg) {
   var t = esc(msg).replace(/(https:\/\/[^\s<]+[^\s<.,)])/g, '<a href="$1" target="_blank">$1</a>');
   return '<p class="err" style="white-space:pre-wrap;overflow-wrap:anywhere">' + t + '</p>';
 }
-function manualUpd(btn) {
-  busy(btn, call('getCode')).then(function (r) {
-    $('man').innerHTML = '<h2 style="margin-top:14px">Manuell uppdatering till ' + esc(r.version) + '</h2>' +
-      '<ol style="padding-left:20px;margin:6px 0">' +
-      '<li>Tryck på <b>Kopiera koden</b>.</li>' +
-      '<li>Öppna <a href="https://script.google.com" target="_blank">script.google.com</a> i datorläge (Safari: aA → Begär datorwebbplats), öppna projektet och <b>Code.gs</b>.</li>' +
-      '<li>Markera all kod, klistra in och spara.</li>' +
-      '<li><b>Implementera → Hantera implementeringar</b> → pennan → Version: <b>Ny version</b> → <b>Implementera</b>. Välj inte Ny implementering, då byter appen adress.</li>' +
-      '<li>Ber Google om nya behörigheter: kör <b>setup</b> en gång.</li></ol>' +
-      '<button class="full" onclick="copyCode(this)">Kopiera koden</button>' +
-      '<textarea id="newcode" readonly spellcheck="false" style="height:90px;margin-top:10px">' + esc(r.src) + '</textarea>' +
-      '<p class="mut small">Vill du att Uppdatera-knappen ska fungera automatiskt behöver skriptet kopplas till ett eget Google Cloud-projekt med Apps Script API påslaget. Det tar cirka 15 minuter och kräver datorläge på console.cloud.google.com.</p>';
-  }).catch(function (e) { $('man').innerHTML = errHtml(e.message); });
-}
-function copyCode(btn) {
-  var ta = $('newcode');
-  function ok() { btn.textContent = 'Kopierat ✓'; }
-  function fallback() {
-    ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length);
-    try { if (document.execCommand('copy')) return ok(); } catch (e) {}
-    btn.textContent = 'Markerat – tryck Kopiera i menyn';
-  }
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ta.value).then(ok, fallback); else fallback();
-}
 function saveAlerts(btn) {
   busy(btn, call('saveSettings', { alertEmails: val('a_em'), alertLowTemp: val('a_lt') }), 'Sparat').then(function () { refresh(); });
 }
-function doUpd(btn) {
-  if (!confirm('Hämta senaste koden från GitHub och uppdatera appen?')) return;
-  busy(btn, call('doUpdate')).then(function (r) {
-    $('upd').innerHTML = '<p><b>Uppdaterad till ' + esc(r.version) + '!</b></p>' +
-      (r.needsAuth ? '<div class="banner">Den nya versionen behöver en ny behörighet. Öppna projektet på script.google.com, välj funktionen <b>setup</b> och tryck Kör, och godkänn. Annars stannar automatiken.</div>' : '') +
-      (r.url ? '<a href="' + esc(r.url) + '" target="_top"><button class="full">Ladda om appen</button></a>' : '<p>Ladda om sidan.</p>');
-  }).catch(function (e) {
-    $('upd').innerHTML = errHtml(e.message) +
-      '<button class="sec full" onclick="manualUpd(this)">Uppdatera manuellt i stället</button><div id="man"></div>';
-  });
-}
-
 /* ---------- Guide ---------- */
 function viewGuide() {
   var g = S.guide, st = S.st, c = st.cfg, h = '<h1>Kom igång</h1><div class="steps">';
