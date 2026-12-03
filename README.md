@@ -23,8 +23,8 @@ Använd Chrome på telefonen och välj **⋮ → Datorversion** på script.googl
 7. **Öppna adressen** i telefonen och lägg den gärna på hemskärmen.
    Skapa ditt konto med installationskoden. Guiden tar dig sedan igenom:
    Sensibo-nyckel → välj pump → Tibber-token → välj hem → temperaturer → Starta.
-8. **Uppdateringar:** under *Inställningar → Uppdatering*, fyll i repot (`ägare/repo`).
-   Därefter räcker det att trycka på **Sök efter uppdatering → Uppdatera nu**.
+8. **Uppdateringar:** appen hämtar nya versioner från `n8j5zd9fds-droid/varmepump` (förvalt, kan ändras
+   under *Inställningar → Uppdatering*). Tryck på **Sök efter uppdatering → Uppdatera nu**.
 
 ## Hur elprisstyrningen fungerar
 

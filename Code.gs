@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -36,7 +36,7 @@ const DEFAULT_CFG = {
   respectExternal: true,   // pausa om någon ändrar med fjärrkontroll/Sensibo-appen
   alertEmails: '',         // mottagare av varningar, kommaseparerade
   alertLowTemp: 15,        // varna om det blir kallare än så här inne (0 = av)
-  githubRepo: '',          // ägare/repo
+  githubRepo: 'n8j5zd9fds-droid/varmepump', // ägare/repo som uppdateringar hämtas från
   githubBranch: 'main'
 };
 
@@ -1058,7 +1058,7 @@ function saveSettings_(p, user) {
     if (user.a && p.githubRepo !== undefined) {
       const repo = String(p.githubRepo).trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '').replace(/\/+$/, '');
       if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Repo ska skrivas som ägare/repo');
-      c.githubRepo = repo;
+      c.githubRepo = repo || DEFAULT_CFG.githubRepo;
     }
     if (user.a && p.githubBranch !== undefined) {
       const b = String(p.githubBranch).trim() || 'main';
@@ -1793,7 +1793,7 @@ function viewSettings() {
       '<button class="sec full" onclick="addUser(this)">Lägg till användare</button></div>';
 
     h += '<div class="card"><h2>Uppdatering</h2><p class="mut">Installerad version: <b>' + esc(st.version) + '</b></p>' +
-      '<label>GitHub-repo (ägare/repo)</label><input id="g_repo" autocapitalize="none" placeholder="dittnamn/varmepump" value="' + esc(c.githubRepo) + '">' +
+      '<label>GitHub-repo (ägare/repo)</label><input id="g_repo" autocapitalize="none" placeholder="n8j5zd9fds-droid/varmepump" value="' + esc(c.githubRepo) + '">' +
       '<label>Gren</label><input id="g_br" autocapitalize="none" value="' + esc(c.githubBranch) + '">' +
       '<label>GitHub-token (bara om repot är privat) ' + (st.keys.github ? '– sparad ✓' : '') + '</label><input id="g_tok" type="password" placeholder="' + (st.keys.github ? 'Lämna tomt för att behålla' : 'Valfritt') + '">' +
       '<button class="sec full" onclick="saveRepo(this)">Spara repo</button>' +
