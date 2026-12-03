@@ -35,6 +35,10 @@ kommandon till pumpen när något behöver ändras.
 
 Lägen: **Elpris** (automatik), **Manuell** (appen rör inget), **Borta** (fast låg temperatur), **Av**.
 
+**Jag fryser** – en stor knapp på startsidan som höjer temperaturen (standard +2° över grundtemperaturen)
+i en begränsad tid (standard 2 h), oavsett elpris och läge. Tryck igen för att förlänga, eller *Avbryt*.
+När tiden är slut tar automatiken över igen; i manuellt läge återställs pumpen till hur den var innan.
+
 Ändrar någon pumpen manuellt (i appen, med fjärrkontrollen eller i Sensibo-appen) pausas automatiken
 i det antal timmar du valt (standard 3 h), så att den inte kör över er.
 

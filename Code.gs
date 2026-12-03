@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -28,6 +28,8 @@ const DEFAULT_CFG = {
   expHours: 4,             // antal dyraste timmar per dygn
   lowerOnlyAbove: 0,       // sänk bara om priset är över X öre/kWh
   overrideHours: 3,        // paus efter manuell ändring
+  coldBoost: 2,            // "Jag fryser": så här många grader extra
+  coldHours: 2,            // "Jag fryser": så här länge
   respectExternal: true,   // pausa om någon ändrar med fjärrkontroll/Sensibo-appen
   githubRepo: '',          // ägare/repo
   githubBranch: 'main'
@@ -117,6 +119,7 @@ const ACTIONS_ = {
   setMode:       { fn: function (p, u) { return setMode_(p, u); } },
   manual:        { fn: function (p, u) { return manual_(p, u); } },
   resume:        { fn: function (p, u) { return resume_(u); } },
+  cold:          { fn: function (p, u) { return cold_(p, u); } },
   runNow:        { fn: function (p, u) { return withLock_(function () { return runAutomation_(u.n); }); } },
   saveSettings:  { fn: function (p, u) { return saveSettings_(p, u); } },
   changePassword:{ fn: function (p, u) { return changePassword_(p, u); } },
@@ -661,20 +664,36 @@ function runAutomation_(who) {
     try { pc = ensurePrices_(false); }
     catch (e) { log_('Kunde inte hämta elpris: ' + cleanErr_(e), 'auto'); pc = getJson_('prices', null); }
 
-    if (cfg.mode === 'manual') { msg = 'Manuellt läge – automatiken väntar'; return msg; }
-    if (st.overrideUntil && now < st.overrideUntil) { msg = 'Pausad till ' + fmtTime_(st.overrideUntil); return msg; }
-    if (st.overrideUntil) {
+    const cold = !!(st.coldUntil && now < st.coldUntil);
+    if (st.coldUntil && !cold) {
+      st.coldUntil = 0;
+      const prev = st.coldPrev; st.coldPrev = null; st.lastApplied = null;
+      if (cfg.mode === 'manual' && prev) {
+        const p0 = getPod_(cfg.podId, true);
+        const sent = applyAc_(cfg.podId, p0.acState || {}, prev);
+        st.lastApplied = sent.on ? { on: true, mode: sent.mode, targetTemperature: sent.targetTemperature } : { on: false };
+        msg = '"Jag fryser" är slut – tillbaka till ' + describeAc_(sent);
+        log_(msg, who);
+        return msg;
+      }
+      log_('"Jag fryser" är slut – automatiken tar över igen', who);
+    }
+
+    if (!cold && cfg.mode === 'manual') { msg = 'Manuellt läge – automatiken väntar'; return msg; }
+    if (!cold && st.overrideUntil && now < st.overrideUntil) { msg = 'Pausad till ' + fmtTime_(st.overrideUntil); return msg; }
+    if (st.overrideUntil && now >= st.overrideUntil) {
       st.overrideUntil = 0; st.lastApplied = null;
       log_('Pausen är slut – automatiken tar över igen', 'auto');
     }
 
-    const d = desired_(cfg, pc, now);
+    const d = cold ? coldDesired_(cfg, pc, st, now) : desired_(cfg, pc, now);
     const pod = getPod_(cfg.podId, true);
     const cur = pod.acState || {};
 
     if (cfg.respectExternal && cfg.overrideHours > 0 && st.lastApplied && !sameState_(cur, st.lastApplied)) {
       st.overrideUntil = now + cfg.overrideHours * 3600 * 1000;
       st.lastApplied = null;
+      if (cold) { st.coldUntil = 0; st.coldPrev = null; }
       msg = 'Ändring utanför appen (' + describeAc_(cur) + ') – pausar till ' + fmtTime_(st.overrideUntil);
       log_(msg, 'auto');
       return msg;
@@ -701,6 +720,43 @@ function runAutomation_(who) {
   }
 }
 
+/** "Jag fryser": höjer temperaturen tillfälligt oavsett elpris och läge. */
+function coldDesired_(cfg, pc, st, now) {
+  const caps = getJson_('caps', {});
+  const base = desired_(cfg, pc, now);
+  let t = cfg.comfort;
+  if (cfg.mode === 'smart' && base && base.ac.targetTemperature !== undefined) t = Math.max(t, base.ac.targetTemperature);
+  return {
+    ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, t + cfg.coldBoost) },
+    why: 'Jag fryser (till ' + fmtTime_(st.coldUntil) + ')'
+  };
+}
+
+function cold_(p, user) {
+  return withLock_(function () {
+    const cfg = cfg_();
+    if (!isConfigured_(cfg)) throw new Error('Ingen pump vald');
+    const st = getJson_('state', {});
+    const now = Date.now();
+    if (p.on) {
+      if (cfg.mode === 'manual' && !(st.coldUntil > now)) {
+        const ac = getPod_(cfg.podId, true).acState || {};
+        st.coldPrev = ac.on ? { on: true, mode: ac.mode, targetTemperature: ac.targetTemperature, fanLevel: ac.fanLevel } : { on: false };
+      }
+      st.coldUntil = now + cfg.coldHours * 3600 * 1000;
+      st.overrideUntil = 0;
+      log_('Jag fryser! +' + cfg.coldBoost + '° till ' + fmtTime_(st.coldUntil), user.n);
+    } else {
+      if (!(st.coldUntil > now)) return 'Inte aktivt';
+      st.coldUntil = 1; // räknas som slut vid nästa körning
+      log_('"Jag fryser" avbrutet', user.n);
+    }
+    st.lastApplied = null;
+    setJson_('state', st);
+    return runAutomation_(user.n);
+  });
+}
+
 function setMode_(p, user) {
   const mode = String(p.mode || '');
   if (['smart', 'manual', 'away', 'off'].indexOf(mode) < 0) throw new Error('Okänt läge');
@@ -709,7 +765,7 @@ function setMode_(p, user) {
     if (mode === 'smart' && !(cfg.homeId && hasProp_('TIBBER_TOKEN'))) throw new Error('Elprisstyrning kräver Tibber. Lägg till under Inställningar.');
     updateCfg_({ mode: mode });
     const st = getJson_('state', {});
-    st.overrideUntil = 0; st.lastApplied = null; st.lastTick = 0;
+    st.overrideUntil = 0; st.lastApplied = null; st.lastTick = 0; st.coldUntil = 0; st.coldPrev = null;
     setJson_('state', st);
     log_('Läge: ' + { smart: 'Elpris', manual: 'Manuell', away: 'Borta', off: 'Av' }[mode], user.n);
     return runAutomation_(user.n);
@@ -745,6 +801,7 @@ function manual_(p, user) {
     const pod = getPod_(cfg.podId, true);
     const sent = applyAc_(cfg.podId, pod.acState || {}, target);
     const st = getJson_('state', {});
+    st.coldUntil = 0; st.coldPrev = null;
     let extra = '';
     if (cfg.mode !== 'manual' && cfg.overrideHours > 0) {
       st.overrideUntil = Date.now() + cfg.overrideHours * 3600 * 1000;
@@ -772,7 +829,7 @@ function status_(user) {
     keys: { sensibo: hasProp_('SENSIBO_KEY'), tibber: hasProp_('TIBBER_TOKEN'), github: hasProp_('GITHUB_TOKEN') },
     cfg: cfg,
     caps: getJson_('caps', {}),
-    state: { overrideUntil: st.overrideUntil || 0, lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' },
+    state: { overrideUntil: st.overrideUntil || 0, coldUntil: st.coldUntil > now ? st.coldUntil : 0, lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' },
     pod: null, podErr: '', plan: [], len: 3600000, priceErr: '', now: null, desired: null
   };
   if (out.configured) {
@@ -787,7 +844,7 @@ function status_(user) {
     out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
     out.now = planNow_(plan, pc.len, now);
   }
-  const d = out.configured ? desired_(cfg, pc, now) : null;
+  const d = !out.configured ? null : (st.coldUntil > now ? coldDesired_(cfg, pc, st, now) : desired_(cfg, pc, now));
   if (d) out.desired = { text: describeAc_(d.ac), why: d.why };
   if (user.a) out.triggers = triggerInfo_();
   return out;
@@ -804,6 +861,8 @@ function saveSettings_(p, user) {
     if (p.cheapHours !== undefined) c.cheapHours = num_(p.cheapHours, 0, 12, DEFAULT_CFG.cheapHours);
     if (p.expHours !== undefined) c.expHours = num_(p.expHours, 0, 12, DEFAULT_CFG.expHours);
     if (p.lowerOnlyAbove !== undefined) c.lowerOnlyAbove = num_(p.lowerOnlyAbove, 0, 2000, 0);
+    if (p.coldBoost !== undefined) c.coldBoost = num_(p.coldBoost, 0.5, 5, DEFAULT_CFG.coldBoost);
+    if (p.coldHours !== undefined) c.coldHours = num_(p.coldHours, 0.5, 8, DEFAULT_CFG.coldHours);
     if (p.overrideHours !== undefined) c.overrideHours = num_(p.overrideHours, 0, 24, DEFAULT_CFG.overrideHours);
     if (p.respectExternal !== undefined) c.respectExternal = !!p.respectExternal;
     if (p.pumpMode !== undefined) {
@@ -1054,6 +1113,10 @@ a{color:var(--acc)}
 .spin{display:inline-block;width:18px;height:18px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:s .7s linear infinite;vertical-align:-3px}
 @keyframes s{to{transform:rotate(360deg)}}
 .center{text-align:center;padding:60px 0;color:var(--mut)}
+.coldbtn{display:flex;align-items:center;gap:10px;width:100%;margin:0 0 14px;background:#2563eb;color:#fff;font-size:18px;min-height:56px;border-radius:var(--r)}
+.coldbtn svg{width:24px;height:24px;flex:0 0 auto}.coldbtn span{margin-left:auto;font-size:14px;font-weight:500;opacity:.9}
+.card.cold{background:#2563eb;color:#fff}.card.cold .mut{color:#dbeafe}.card.cold button.sec{background:rgba(255,255,255,.2);color:#fff}.card.cold button.danger{color:#fff;border-color:rgba(255,255,255,.5)}
+@media (prefers-color-scheme:dark){.coldbtn,.card.cold{background:#1d4ed8}}
 </style>
 </head>
 <body>
@@ -1202,7 +1265,15 @@ function viewHome() {
     '<div style="text-align:right"><div style="font-size:20px;font-weight:700">' + (ac.on ? esc(MODES[ac.mode] || ac.mode) + ' ' + deg(ac.targetTemperature) + '°' : 'Av') + '</div>' +
     '<div class="mut">Pumpen just nu</div></div></div></div>';
 
-  if (st.state.overrideUntil > Date.now() && c.mode !== 'manual') {
+  if (st.state.coldUntil > Date.now()) {
+    h += '<div class="card cold"><div class="row between"><div><b>Jag fryser</b><div class="mut">' + esc(st.desired ? st.desired.text : '') + ' till ' + fmtT(st.state.coldUntil) + '</div></div>' +
+      '<button class="sec" style="flex:0" onclick="cold(true, this)">+' + deg(c.coldHours) + ' h</button>' +
+      '<button class="danger" style="flex:0;margin:0" onclick="cold(false, this)">Avbryt</button></div></div>';
+  } else {
+    h += '<button class="coldbtn" onclick="cold(true, this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v20M4.9 6l14.2 12M19.1 6L4.9 18M9 3.5l3 2.5 3-2.5M9 20.5l3-2.5 3 2.5"/></svg>Jag fryser<span>+' + deg(c.coldBoost) + '° i ' + deg(c.coldHours) + ' h</span></button>';
+  }
+
+  if (st.state.overrideUntil > Date.now() && c.mode !== 'manual' && !(st.state.coldUntil > Date.now())) {
     h += '<div class="banner">Automatiken är pausad till ' + fmtT(st.state.overrideUntil) + ' efter en manuell ändring.' +
       '<button class="sec full" onclick="busy(this, call(\'resume\'), \'Automatiken återupptagen\').then(function(){refresh()})">Återuppta nu</button></div>';
   }
@@ -1232,6 +1303,10 @@ function modeHelp(c) {
   if (c.mode === 'manual') return 'Appen styr inte pumpen automatiskt. Ändra själv nedan.';
   if (c.mode === 'away') return 'Håller ' + deg(c.awayTemp) + '° medan ni är borta.';
   return 'Pumpen hålls avstängd.';
+}
+
+function cold(on, btn) {
+  busy(btn, call('cold', { on: on }), on ? 'Värmen höjs' : 'Avbrutet').then(function () { refresh(); });
 }
 
 function setMode(m, btn) {
@@ -1332,6 +1407,8 @@ function viewSettings() {
     numField('s_ch', 'Antal billiga timmar per dygn', c.cheapHours, 1) +
     numField('s_eh', 'Antal dyra timmar per dygn', c.expHours, 1) +
     numField('s_loa', 'Sänk bara om priset är över (öre/kWh, 0 = alltid)', c.lowerOnlyAbove, 1) +
+    numField('s_cb', '"Jag fryser": höj så här mycket (°C)', c.coldBoost) +
+    numField('s_chr', '"Jag fryser": så här länge (timmar)', c.coldHours) +
     numField('s_oh', 'Paus efter manuell ändring (timmar, 0 = ingen)', c.overrideHours, 1) +
     '<div class="chk"><input type="checkbox" id="s_re"' + (c.respectExternal ? ' checked' : '') + '><span>Pausa även när någon ändrar med fjärrkontrollen eller Sensibo-appen</span></div>' +
     '<button class="full" onclick="saveSettings(this)">Spara</button></div>';
@@ -1391,7 +1468,7 @@ function saveSettings(btn) {
   busy(btn, call('saveSettings', {
     pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'),
     awayTemp: val('s_away'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
-    overrideHours: val('s_oh'), respectExternal: $('s_re').checked
+    coldBoost: val('s_cb'), coldHours: val('s_chr'), overrideHours: val('s_oh'), respectExternal: $('s_re').checked
   }), 'Sparat').then(function () { refresh(); });
 }
 function changePw(btn) {
