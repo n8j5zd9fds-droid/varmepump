@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -1265,6 +1265,8 @@ a{color:var(--acc)}
 .spin{display:inline-block;width:18px;height:18px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:s .7s linear infinite;vertical-align:-3px}
 @keyframes s{to{transform:rotate(360deg)}}
 .center{text-align:center;padding:60px 0;color:var(--mut)}
+.htip{position:absolute;top:4px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:14px;line-height:1.5;box-shadow:0 4px 14px rgba(0,0,0,.15);pointer-events:none;white-space:nowrap}
+.htip i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
 .quick{display:flex;gap:10px;margin:0 0 14px}.quick>*{flex:1}
 .qbtn{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;color:#fff;font-size:17px;min-height:76px;border-radius:var(--r);padding:12px 14px}
 .qbtn svg{width:24px;height:24px}.qbtn span{font-size:13px;font-weight:500;opacity:.9}
@@ -1578,7 +1580,15 @@ function drawHist() {
     var lbl = HIST.hours === 24 ? fmtT(m * 60000) : new Date(m * 60000).toLocaleDateString('sv-SE', { weekday: 'short', timeZone: 'Europe/Stockholm' });
     g += '<line x1="' + X(m) + '" x2="' + X(m) + '" y1="' + T + '" y2="' + (T + ih) + '" stroke="var(--line)"/><text x="' + X(m) + '" y="' + (H - 6) + '" text-anchor="middle">' + lbl + '</text>';
   }
-  el.innerHTML = '<svg width="' + W + '" height="' + H + '" style="display:block;font-size:12px;fill:var(--mut)">' + g + '</svg>';
+  g += '<g id="hcur" style="display:none"><line id="hcl" y1="' + T + '" y2="' + (T + ih) + '" stroke="var(--fg)" stroke-width="1"/>' +
+    '<circle id="hct" r="4" fill="#ea580c" stroke="var(--card)" stroke-width="2"/><circle id="hci" r="5.5" fill="var(--acc)" stroke="var(--card)" stroke-width="2"/></g>';
+  el.innerHTML = '<svg width="' + W + '" height="' + H + '" style="display:block;font-size:12px;fill:var(--mut)">' + g + '</svg><div id="htip" class="htip" hidden></div>';
+  el.style.position = 'relative';
+  el.style.touchAction = 'pan-y';
+  el.style.userSelect = 'none';
+  HIST.geo = { pts: pts, X: X, Y: Y, L: L, iw: iw, W: W, from: from, now: now };
+  el.onpointerdown = el.onpointermove = histCursor;
+  el.onpointerup = el.onpointerleave = el.onpointercancel = function () { clearTimeout(HIST.ht); HIST.ht = setTimeout(hideCursor, 2500); };
   var ins = pts.filter(function (x) { return x[1] != null; }).map(function (x) { return x[1] / 10; });
   var avg = ins.reduce(function (a, b) { return a + b; }, 0) / ins.length;
   var onShare = pts.filter(function (x) { return x[2]; }).length / pts.length;
@@ -1589,6 +1599,37 @@ function drawHist() {
     '<div><div class="mut small">Pumpen på</div><b style="font-size:20px">' + Math.round(onShare * 100) + ' %</b></div></div></div>';
 }
 window.addEventListener('resize', function () { if (S.tab === 'history' && HIST.data) drawHist(); });
+
+/* Dra fingret (eller musen) över grafen för att se exakta värden */
+function histCursor(e) {
+  var g = HIST.geo, el = $('hc'); if (!g || !el) return;
+  var x = e.clientX - el.getBoundingClientRect().left;
+  if (x < g.L - 12 || x > g.L + g.iw + 12) return;
+  clearTimeout(HIST.ht);
+  var m = g.from + (x - g.L) / g.iw * (g.now - g.from), p = g.pts[0];
+  g.pts.forEach(function (q) { if (Math.abs(q[0] - m) < Math.abs(p[0] - m)) p = q; });
+  var px = g.X(p[0]);
+  $('hcur').style.display = '';
+  $('hcl').setAttribute('x1', px); $('hcl').setAttribute('x2', px);
+  var ci = $('hci'), ct = $('hct');
+  if (p[1] != null) { ci.style.display = ''; ci.setAttribute('cx', px); ci.setAttribute('cy', g.Y(p[1] / 10)); } else ci.style.display = 'none';
+  if (p[2]) { ct.style.display = ''; ct.setAttribute('cx', px); ct.setAttribute('cy', g.Y(p[2] / 10)); } else ct.style.display = 'none';
+  var ms = p[0] * 60000;
+  var day = dayK(ms) === dayK(Date.now()) ? 'Idag' : new Date(ms).toLocaleDateString('sv-SE', { weekday: 'long', timeZone: 'Europe/Stockholm' });
+  var tip = $('htip');
+  tip.innerHTML = '<div class="mut small">' + esc(day.charAt(0).toUpperCase() + day.slice(1)) + ' ' + fmtT(ms) + '</div>' +
+    '<div><i style="background:var(--acc)"></i>Inne <b>' + (p[1] != null ? deg(p[1] / 10) + '°' : '–') + '</b></div>' +
+    '<div><i style="background:#ea580c"></i>Inställt <b>' + (p[2] ? deg(p[2] / 10) + '°' : 'Av') + '</b></div>' +
+    '<div><i style="background:var(--norm)"></i>Elpris <b>' + (p[3] != null ? kr(p[3]) + ' kr' : '–') + '</b></div>';
+  tip.hidden = false;
+  var tw = tip.offsetWidth;
+  var left = px < g.W / 2 ? px + 12 : px - tw - 12;
+  tip.style.left = Math.max(0, Math.min(g.W - tw, left)) + 'px';
+}
+function hideCursor() {
+  if ($('hcur')) $('hcur').style.display = 'none';
+  if ($('htip')) $('htip').hidden = true;
+}
 
 function viewPrices() {
   var st = S.st, h = '<h1>Elpris</h1>';
