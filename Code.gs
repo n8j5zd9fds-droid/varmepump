@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.7.2';
+const APP_VERSION = '1.7.3';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -66,7 +66,7 @@ function setup() {
     console.log('Triggers är skapade. Konton finns redan.');
   }
   const url = ScriptApp.getService().getUrl();
-  console.log(url ? 'Appens adress: ' + url : 'Appen är inte driftsatt ännu (Driftsätt → Ny driftsättning → Webbapp).');
+  console.log(url ? 'Appens adress: ' + url : 'Appen är inte implementerad ännu (Implementera → Ny implementering → Webbapp).');
 }
 
 /** Tidsstyrd trigger var 5:e minut. */
@@ -1247,7 +1247,7 @@ function doUpdate_(user) {
       return d.deploymentConfig && d.deploymentConfig.versionNumber &&
         (d.entryPoints || []).some(function (e) { return e.entryPointType === 'WEB_APP'; });
     });
-    if (deps.length !== 1) throw new Error('Hittade inte rätt driftsättning. Öppna appen via /exec-länken.');
+    if (deps.length !== 1) throw new Error('Hittade inte rätt implementering. Öppna appen via /exec-länken.');
     depId = deps[0].deploymentId;
   }
   gas_('put', '/deployments/' + depId, {
@@ -1901,7 +1901,7 @@ function manualUpd(btn) {
       '<li>Tryck på <b>Kopiera koden</b>.</li>' +
       '<li>Öppna <a href="https://script.google.com" target="_blank">script.google.com</a> i datorläge (Safari: aA → Begär datorwebbplats), öppna projektet och <b>Code.gs</b>.</li>' +
       '<li>Markera all kod, klistra in och spara.</li>' +
-      '<li><b>Driftsätt → Hantera driftsättningar</b> → pennan → Version: <b>Ny version</b> → <b>Driftsätt</b>. Adressen till appen är densamma.</li>' +
+      '<li><b>Implementera → Hantera implementeringar</b> → pennan → Version: <b>Ny version</b> → <b>Implementera</b>. Välj inte Ny implementering, då byter appen adress.</li>' +
       '<li>Ber Google om nya behörigheter: kör <b>setup</b> en gång.</li></ol>' +
       '<button class="full" onclick="copyCode(this)">Kopiera koden</button>' +
       '<textarea id="newcode" readonly spellcheck="false" style="height:90px;margin-top:10px">' + esc(r.src) + '</textarea>' +

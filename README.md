@@ -18,8 +18,10 @@ Använd Chrome på telefonen och välj **⋮ → Datorversion** på script.googl
 5. **Kör setup:** välj funktionen `setup` i listan överst → *Kör* → godkänn behörigheterna
    (*Avancerat → Gå till Värmepumpen (osäker)* – det är ditt eget skript).
    Körningsloggen visar din **installationskod**. Skriv upp den.
-6. **Driftsätt:** *Driftsätt → Ny driftsättning* → typ *Webbapp* →
-   *Kör som: Jag*, *Vem har åtkomst: Alla* → *Driftsätt*. Kopiera webbappens adress (slutar på `/exec`).
+6. **Implementera:** *Implementera → Ny implementering* → typ *Webbapp* →
+   *Kör som: Jag*, *Vem har åtkomst: Alla* → *Implementera*. Kopiera webbappens adress (slutar på `/exec`).
+   Vid manuell uppdatering senare: *Implementera → Hantera implementeringar* → pennan → *Ny version* → *Implementera*
+   (inte *Ny implementering* – då byter appen adress).
 7. **Öppna adressen** i telefonen och lägg den gärna på hemskärmen.
    Skapa ditt konto med installationskoden. Guiden tar dig sedan igenom:
    Sensibo-nyckel → välj pump → Tibber-token → välj hem → temperaturer → Starta.
