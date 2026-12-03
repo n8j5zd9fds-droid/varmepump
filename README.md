@@ -1,0 +1,56 @@
+# Värmepumpen
+
+Mobil webbapp som styr en luftvärmepump via **Sensibo**, med elprisstyrning via **Tibber**.
+Körs gratis i Google Apps Script. All kod ligger i `Code.gs`.
+
+## Installation (från telefonen)
+
+Använd Chrome på telefonen och välj **⋮ → Datorversion** på script.google.com, annars går redigeraren inte att använda.
+
+1. **Slå på Apps Script API** (krävs för Uppdatera-knappen):
+   öppna <https://script.google.com/home/usersettings> och slå på *Google Apps Script API*.
+2. **Skapa projektet:** gå till <https://script.google.com> → *Nytt projekt*. Döp det till t.ex. *Värmepumpen*.
+3. **Klistra in koden:** öppna `Code.gs` här i repot → *Raw* → markera allt → kopiera. Ersätt allt i `Code.gs` i redigeraren och spara.
+4. **Manifestet (bara första gången):** *Projektinställningar* (kugghjulet) → kryssa i
+   *Visa manifestfilen "appsscript.json" i redigeraren*. Öppna `appsscript.json` i redigeraren
+   och ersätt innehållet med [`appsscript.json`](appsscript.json) från repot. Spara.
+   (Det behövs för att appen ska få uppdatera sig själv. Senare uppdateringar tar med manifestet automatiskt.)
+5. **Kör setup:** välj funktionen `setup` i listan överst → *Kör* → godkänn behörigheterna
+   (*Avancerat → Gå till Värmepumpen (osäker)* – det är ditt eget skript).
+   Körningsloggen visar din **installationskod**. Skriv upp den.
+6. **Driftsätt:** *Driftsätt → Ny driftsättning* → typ *Webbapp* →
+   *Kör som: Jag*, *Vem har åtkomst: Alla* → *Driftsätt*. Kopiera webbappens adress (slutar på `/exec`).
+7. **Öppna adressen** i telefonen och lägg den gärna på hemskärmen.
+   Skapa ditt konto med installationskoden. Guiden tar dig sedan igenom:
+   Sensibo-nyckel → välj pump → Tibber-token → välj hem → temperaturer → Starta.
+8. **Uppdateringar:** under *Inställningar → Uppdatering*, fyll i repot (`ägare/repo`).
+   Därefter räcker det att trycka på **Sök efter uppdatering → Uppdatera nu**.
+
+## Hur elprisstyrningen fungerar
+
+Varje dygn markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
+och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigräns).
+Övrig tid gäller grundtemperaturen. Automatiken körs var 15:e minut och skickar bara
+kommandon till pumpen när något behöver ändras.
+
+Lägen: **Elpris** (automatik), **Manuell** (appen rör inget), **Borta** (fast låg temperatur), **Av**.
+
+Ändrar någon pumpen manuellt (i appen, med fjärrkontrollen eller i Sensibo-appen) pausas automatiken
+i det antal timmar du valt (standard 3 h), så att den inte kör över er.
+
+## Säkerhet
+
+- Egna konton med lösenord. Lösenorden lagras som PBKDF2-SHA256 med salt, aldrig i klartext.
+- Inloggningen ger en sessionstoken som gäller i 30 dagar. Utloggning och lösenordsbyte avslutar sessioner.
+- Skydd mot gissning: 5 fel för ett namn ger 15 minuters spärr, och 30 fel totalt spärrar all inloggning i en timme.
+- Första kontot kräver installationskoden från körningsloggen, så ingen annan med länken kan ta över appen.
+- Sensibo-, Tibber- och GitHub-nycklar ligger i *Skriptegenskaper* och skickas aldrig till webbläsaren.
+- Bara administratörer kan ändra nycklar, användare och uppdatera.
+
+**Glömt lösenordet?** I redigeraren: *Projektinställningar → Skriptegenskaper* → ta bort egenskapen `users`.
+Kör sedan `setup` igen för att få en ny installationskod. Övriga inställningar finns kvar.
+
+## Kvoter
+
+Ungefär 96 körningar per dygn med 1–2 nätverksanrop vardera (några hundra UrlFetch per dygn av 20 000).
+Triggertiden blir några minuter per dygn av 90.
