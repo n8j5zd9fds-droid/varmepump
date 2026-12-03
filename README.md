@@ -43,6 +43,22 @@ automatiken över igen; i manuellt läge återställs pumpen till hur den var in
 Ändrar någon pumpen manuellt (i appen, med fjärrkontrollen eller i Sensibo-appen) pausas automatiken
 i det antal timmar du valt (standard 3 h), så att den inte kör över er.
 
+## Historik och varningar
+
+Fliken **Historik** visar innetemperatur, inställd temperatur och elpris för senaste dygnet eller 3 dygn
+(en mätpunkt var 15:e minut).
+
+Under *Inställningar → Varningar via mejl* anger du upp till 3 mejladresser. Du får mejl när
+- Sensibo inte svarar eller enheten är offline (efter 30 min),
+- elpriset inte gått att hämta på 3 timmar (i läget Elpris),
+- det varit kallare inne än din gräns i 30 min (standard 15°, 0 = av),
+- automatiken har stannat (kontrolleras varje natt, triggers återskapas automatiskt),
+
+och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail (gratis, max 100 per dygn).
+
+> Behörigheten för mejl ingår i `appsscript.json`. Om du installerade en äldre version utan den:
+> tryck på Uppdatera i appen och kör sedan `setup` en gång i redigeraren för att godkänna.
+
 ## Säkerhet
 
 - Egna konton med lösenord. Lösenorden lagras som PBKDF2-SHA256 med salt, aldrig i klartext.

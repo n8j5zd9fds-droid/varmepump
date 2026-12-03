@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -33,6 +33,8 @@ const DEFAULT_CFG = {
   hotDrop: 2,              // "Jag svettas": så här många grader lägre
   hotHours: 2,             // "Jag svettas": så här länge
   respectExternal: true,   // pausa om någon ändrar med fjärrkontroll/Sensibo-appen
+  alertEmails: '',         // mottagare av varningar, kommaseparerade
+  alertLowTemp: 15,        // varna om det blir kallare än så här inne (0 = av)
   githubRepo: '',          // ägare/repo
   githubBranch: 'main'
 };
@@ -71,7 +73,10 @@ function tick() {
   const st = getJson_('state', {});
   if (st.lastTick && Date.now() - st.lastTick < 60 * 1000) return; // skydd mot spam
   try {
-    withLock_(function () { runAutomation_('auto'); });
+    withLock_(function () {
+      runAutomation_('auto');
+      try { monitor_(); } catch (e) { log_('Fel i övervakningen: ' + cleanErr_(e), 'auto'); }
+    });
   } catch (e) {
     log_('Fel i automatiken: ' + cleanErr_(e), 'auto');
   }
@@ -88,6 +93,16 @@ function dailyCleanup() {
       if (!s || s.exp < now) props_().deleteProperty(k);
     } catch (e) { props_().deleteProperty(k); }
   });
+  // Vakthund: har automatiken stannat? Återskapa triggers och varna.
+  const cfg = cfg_();
+  const st = getJson_('state', {});
+  if (isConfigured_(cfg) && (!st.lastTick || now - st.lastTick > 2 * 3600 * 1000)) {
+    ensureTriggers_();
+    log_('Automatiken hade stannat – triggers återskapade', 'auto');
+    sendAlert_('Automatiken hade stannat', 'Automatiken hade inte körts sedan ' +
+      (st.lastTick ? Utilities.formatDate(new Date(st.lastTick), TZ, 'd/M HH:mm') : 'start') +
+      '. Triggers har återskapats automatiskt. Kontrollera att appen fungerar.');
+  }
 }
 
 /** Enda API:t som webbläsaren anropar. */
@@ -127,6 +142,7 @@ const ACTIONS_ = {
   changePassword:{ fn: function (p, u) { return changePassword_(p, u); } },
   logout:        { fn: function (p, u) { props_().deleteProperty(u.key); return true; } },
   log:           { fn: function () { return getJson_('log', []); } },
+  history:       { fn: function () { return getJson_('hist', []); } },
 
   setKey:        { admin: true, fn: function (p, u) { return setKey_(p, u); } },
   listPods:      { admin: true, fn: function () { return listPods_(); } },
@@ -141,7 +157,8 @@ const ACTIONS_ = {
   resetPassword: { admin: true, fn: function (p, u) { return resetPassword_(p, u); } },
   ensureTriggers:{ admin: true, fn: function () { ensureTriggers_(); return triggerInfo_(); } },
   checkUpdate:   { admin: true, fn: function () { return checkUpdate_(); } },
-  doUpdate:      { admin: true, fn: function (p, u) { return doUpdate_(u); } }
+  doUpdate:      { admin: true, fn: function (p, u) { return doUpdate_(u); } },
+  testMail:      { admin: true, fn: function () { return testMail_(); } }
 };
 
 /* ============================================================
@@ -834,6 +851,104 @@ function manual_(p, user) {
 }
 
 /* ============================================================
+ *  Övervakning: historik och mejlvarningar
+ * ============================================================ */
+
+/** Körs efter varje automatikkörning: sparar historik och skickar varningar. */
+function monitor_() {
+  const cfg = cfg_();
+  if (!isConfigured_(cfg)) return;
+  const now = Date.now();
+  let pod = null, podErr = '';
+  try { pod = getPod_(cfg.podId, false); } catch (e) { podErr = cleanErr_(e); }
+  const pc = getJson_('prices', null);
+  const cur = pc ? planNow_(pc.list.map(function (x) { return [x[0], x[1]]; }), pc.len, now) : null;
+  const st = getJson_('state', {});
+
+  if (pod) addHistory_(now, pod, cur ? cur[1] : null);
+
+  const al = st.alerts || {};
+  const tibberOn = !!(cfg.homeId && hasProp_('TIBBER_TOKEN'));
+  checkAlert_(al, 'sensibo', !!podErr || !!(pod && !pod.alive), 30,
+    'Sensibo svarar inte',
+    podErr ? 'Appen får inte kontakt med Sensibo: ' + podErr : 'Sensibo-enheten är offline. Kontrollera ström och wifi.');
+  checkAlert_(al, 'price', tibberOn && cfg.mode === 'smart' && !cur, 180,
+    'Elpris saknas',
+    'Appen har inte kunnat hämta elpris från Tibber på flera timmar. Kontrollera Tibber-token under Inställningar. Pumpen går på grundtemperaturen så länge.');
+  const t = pod && pod.temp;
+  checkAlert_(al, 'lowtemp', cfg.alertLowTemp > 0 && t != null && t < cfg.alertLowTemp, 30,
+    'Kallt inne (' + (t != null ? String(Math.round(t * 10) / 10).replace('.', ',') : '?') + '°)',
+    'Innetemperaturen har legat under ' + cfg.alertLowTemp + '° i minst en halvtimme. Pumpen står på: ' +
+    (pod ? describeAc_(pod.acState) : 'okänt') + '.');
+  st.alerts = al;
+  setJson_('state', st);
+}
+
+/** Historik: [minut, inne*10, inställt*10 (0 = av), öre]. Max 3 dygn, ryms i en egenskap (9 kB). */
+function addHistory_(now, pod, ore) {
+  const h = getJson_('hist', []);
+  const m = Math.round(now / 60000);
+  if (h.length && m - h[h.length - 1][0] < 10) return;
+  const ac = pod.acState || {};
+  h.push([
+    m,
+    pod.temp != null ? Math.round(pod.temp * 10) : null,
+    ac.on && ac.targetTemperature != null ? Math.round(ac.targetTemperature * 10) : 0,
+    ore != null ? Math.round(ore) : null
+  ]);
+  const from = m - 3 * 24 * 60;
+  while (h.length && h[0][0] < from) h.shift();
+  let json = JSON.stringify(h);
+  while (json.length > 8500 && h.length) { h.splice(0, 10); json = JSON.stringify(h); }
+  props_().setProperty('hist', json);
+}
+
+function checkAlert_(al, key, active, graceMin, subject, body) {
+  const now = Date.now();
+  let r = al[key];
+  if (active) {
+    if (!r) r = al[key] = { since: now };
+    if (!r.sent && now - r.since >= graceMin * 60000) {
+      if (sendAlert_(subject, body)) { r.sent = now; r.subj = subject; }
+      else r.sent = -1; // ingen mottagare/misslyckades – försök inte varje kvart
+    }
+  } else if (r) {
+    if (r.sent > 0) sendAlert_('Löst: ' + r.subj, 'Det fungerar som vanligt igen.');
+    delete al[key];
+  }
+}
+
+function alertRecipients_() {
+  return String(cfg_().alertEmails || '').split(/\s*,\s*/).filter(String);
+}
+
+function sendAlert_(subject, body) {
+  const to = alertRecipients_();
+  if (!to.length) return false;
+  try {
+    const url = ScriptApp.getService().getUrl();
+    MailApp.sendEmail({
+      to: to.join(','), name: 'Värmepumpen', subject: 'Värmepumpen: ' + subject,
+      body: body + (url ? '\n\nÖppna appen: ' + url : '') + '\n\nDu får detta mejl eftersom adressen är angiven under Inställningar → Varningar.'
+    });
+    log_('Varning mejlad: ' + subject, 'auto');
+    return true;
+  } catch (e) {
+    log_('Kunde inte skicka mejl: ' + cleanErr_(e), 'auto');
+    return false;
+  }
+}
+
+function testMail_() {
+  const to = alertRecipients_();
+  if (!to.length) throw new Error('Spara minst en mejladress först');
+  if (MailApp.getRemainingDailyQuota() < 1) throw new Error('Dagens mejlkvot är slut, försök i morgon');
+  MailApp.sendEmail({ to: to.join(','), name: 'Värmepumpen', subject: 'Värmepumpen: testmejl',
+    body: 'Det här är ett test. Varningar från värmepumpsappen kommer till den här adressen.' });
+  return to.join(', ');
+}
+
+/* ============================================================
  *  Status och inställningar
  * ============================================================ */
 
@@ -886,6 +1001,13 @@ function saveSettings_(p, user) {
     if (p.hotHours !== undefined) c.hotHours = num_(p.hotHours, 0.5, 8, DEFAULT_CFG.hotHours);
     if (p.overrideHours !== undefined) c.overrideHours = num_(p.overrideHours, 0, 24, DEFAULT_CFG.overrideHours);
     if (p.respectExternal !== undefined) c.respectExternal = !!p.respectExternal;
+    if (user.a && p.alertEmails !== undefined) {
+      const list = String(p.alertEmails).split(/[,;\s]+/).map(function (x) { return x.trim(); }).filter(String);
+      if (list.length > 3) throw new Error('Högst 3 mejladresser');
+      list.forEach(function (x) { if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x)) throw new Error('Ogiltig mejladress: ' + x); });
+      c.alertEmails = list.join(', ');
+    }
+    if (user.a && p.alertLowTemp !== undefined) c.alertLowTemp = num_(p.alertLowTemp, 0, 25, DEFAULT_CFG.alertLowTemp);
     if (p.pumpMode !== undefined) {
       if (['heat', 'cool'].indexOf(p.pumpMode) < 0) throw new Error('Ogiltigt pumpläge');
       c.pumpMode = p.pumpMode;
@@ -1032,6 +1154,14 @@ function doUpdate_(user) {
 
   const content = gas_('get', '/content');
   const files = content.files || [];
+  let newScopes = [];
+  if (manifest) {
+    try {
+      const oldM = files.filter(function (f) { return f.type === 'JSON' && f.name === 'appsscript'; })[0];
+      const oldS = oldM ? (JSON.parse(oldM.source).oauthScopes || []) : [];
+      newScopes = JSON.parse(manifest).oauthScopes.filter(function (x) { return oldS.indexOf(x) < 0; });
+    } catch (e) {}
+  }
   const serverFiles = files.filter(function (f) { return f.type === 'SERVER_JS'; });
   let targetName = 'Code';
   if (!serverFiles.some(function (f) { return f.name === 'Code'; })) {
@@ -1068,7 +1198,8 @@ function doUpdate_(user) {
     }
   });
   log_('Uppdaterad från ' + APP_VERSION + ' till ' + remoteVersion + ' (version ' + ver.versionNumber + ')', user.n);
-  return { version: remoteVersion, url: url };
+  if (newScopes.length) log_('Uppdateringen kräver nya behörigheter – kör setup i redigeraren', user.n);
+  return { version: remoteVersion, url: url, needsAuth: newScopes.length > 0 };
 }
 
 /* ============================================================
@@ -1121,7 +1252,7 @@ button:disabled{opacity:.5}
 .legend{display:flex;gap:14px;font-size:13px;color:var(--mut);margin-top:8px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 nav{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);display:flex;padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
-nav button{flex:1;background:transparent;color:var(--mut);font-size:13px;padding:6px;min-height:52px;font-weight:600}
+nav button{flex:1;min-width:0;background:transparent;color:var(--mut);font-size:13px;padding:6px;min-height:52px;font-weight:600}
 nav button.on{color:var(--acc)}
 nav svg{display:block;margin:0 auto 2px;width:22px;height:22px}
 .list{margin:0;padding:0;list-style:none}.list li{padding:10px 0;border-top:1px solid var(--line)}.list li:first-child{border-top:0}
@@ -1199,11 +1330,12 @@ function render(html, showNav) {
 
 var ICONS = {
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11l9-8 9 8v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg>',
+  history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg>',
   prices: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>',
   settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>'
 };
 function navHtml() {
-  var t = [['home', 'Hem'], ['prices', 'Elpris'], ['settings', 'Inställningar']];
+  var t = [['home', 'Hem'], ['prices', 'Elpris'], ['history', 'Historik'], ['settings', 'Inställningar']];
   return '<nav>' + t.map(function (x) {
     return '<button class="' + (S.tab === x[0] ? 'on' : '') + '" onclick="go(\'' + x[0] + '\')">' + ICONS[x[0]] + x[1] + '</button>';
   }).join('') + '</nav>';
@@ -1270,6 +1402,7 @@ function draw() {
   if (!S.st) return refresh();
   if (S.guide) return viewGuide();
   if (S.tab === 'prices') return viewPrices();
+  if (S.tab === 'history') return viewHistory();
   if (S.tab === 'settings') return viewSettings();
   viewHome();
 }
@@ -1395,6 +1528,68 @@ function chartHtml(plan, len) {
     '<div class="legend"><span><i style="background:var(--cheap)"></i>Billigt</span><span><i style="background:var(--norm)"></i>Normalt</span><span><i style="background:var(--exp)"></i>Dyrt</span></div>';
 }
 
+/* ---------- Historik ---------- */
+var HIST = { data: null, hours: 24 };
+function viewHistory() {
+  var h = '<h1>Historik</h1><div class="card"><div class="seg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
+    '<button class="' + (HIST.hours === 24 ? 'on' : '') + '" onclick="HIST.hours=24;drawHist()">Senaste dygnet</button>' +
+    '<button class="' + (HIST.hours === 72 ? 'on' : '') + '" onclick="HIST.hours=72;drawHist()">3 dygn</button></div>' +
+    '<div id="hc" style="height:240px"><div class="center" style="padding:90px 0"><span class="spin"></span></div></div>' +
+    '<div class="legend"><span><i style="background:var(--acc)"></i>Inne</span><span><i style="background:#ea580c"></i>Inställt</span><span><i style="background:var(--norm);opacity:.5"></i>Elpris</span></div></div>' +
+    '<div id="hstats"></div>' +
+    '<p class="mut small">En mätpunkt sparas var 15:e minut. Historiken sparas i 3 dygn.</p>';
+  render(h, true);
+  call('history').then(function (d) { HIST.data = d; drawHist(); }).catch(function (e) { $('hc').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
+}
+function drawHist() {
+  if (S.tab !== 'history') return;
+  if (!$('hc') || !document.querySelector('.seg')) return viewHistory();
+  var segs = document.querySelectorAll('.card .seg button');
+  if (segs.length === 2) { segs[0].className = HIST.hours === 24 ? 'on' : ''; segs[1].className = HIST.hours === 72 ? 'on' : ''; }
+  var el = $('hc'), d = HIST.data || [], now = Date.now() / 60000, from = now - HIST.hours * 60;
+  var pts = d.filter(function (x) { return x[0] >= from; });
+  if (pts.length < 2) { el.innerHTML = '<p class="mut" style="padding-top:80px;text-align:center">Ingen historik än. Den fylls på var 15:e minut.</p>'; $('hstats').innerHTML = ''; return; }
+  var W = el.clientWidth, H = 240, L = 30, Rm = 34, T = 10, B = 24, iw = W - L - Rm, ih = H - T - B;
+  var temps = [];
+  pts.forEach(function (x) { if (x[1] != null) temps.push(x[1] / 10); if (x[2]) temps.push(x[2] / 10); });
+  var lo = Math.floor(Math.min.apply(null, temps) - 0.5), hi = Math.ceil(Math.max.apply(null, temps) + 0.5);
+  var pmax = Math.max.apply(null, pts.map(function (x) { return x[3] || 0; }).concat([50]));
+  function X(m) { return L + (m - from) / (now - from) * iw; }
+  function Y(t) { return T + (hi - t) / (hi - lo) * ih; }
+  var g = '';
+  var step = hi - lo > 8 ? 2 : 1;
+  for (var t = lo; t <= hi; t += step) g += '<line x1="' + L + '" x2="' + (L + iw) + '" y1="' + Y(t) + '" y2="' + Y(t) + '" stroke="var(--line)"/><text x="' + (L - 6) + '" y="' + (Y(t) + 4) + '" text-anchor="end">' + t + '°</text>';
+  var pk = Math.ceil(pmax / 100);
+  g += '<text x="' + (L + iw + 4) + '" y="' + (T + 10) + '">' + pk + ' kr</text><text x="' + (L + iw + 4) + '" y="' + (T + ih) + '">0</text>';
+  var bw = Math.max(1, iw / (HIST.hours * 4) - 0.5);
+  pts.forEach(function (x) { if (x[3] == null) return; var bh = Math.max(0, x[3]) / (pk * 100) * ih; g += '<rect x="' + (X(x[0]) - bw / 2) + '" y="' + (T + ih - bh) + '" width="' + bw + '" height="' + bh + '" fill="var(--norm)" opacity=".28"/>'; });
+  var tgt = '', inn = '', prev = null;
+  pts.forEach(function (x) {
+    if (x[2]) { tgt += (prev && prev[2] ? ' L' + X(x[0]) + ' ' + Y(prev[2] / 10) + ' L' : ' M') + X(x[0]) + ' ' + Y(x[2] / 10); }
+    prev = x;
+  });
+  prev = null;
+  pts.forEach(function (x) { if (x[1] != null) { inn += (prev && prev[1] != null && x[0] - prev[0] < 45 ? ' L' : ' M') + X(x[0]) + ' ' + Y(x[1] / 10); } prev = x; });
+  g += '<path d="' + tgt + '" fill="none" stroke="#ea580c" stroke-width="2" stroke-dasharray="5 4"/>';
+  g += '<path d="' + inn + '" fill="none" stroke="var(--acc)" stroke-width="2.5" stroke-linejoin="round"/>';
+  var stepH = HIST.hours === 24 ? 6 : 24;
+  var first = Math.ceil(from / (stepH * 60)) * stepH * 60;
+  for (var m = first; m <= now; m += stepH * 60) {
+    var lbl = HIST.hours === 24 ? fmtT(m * 60000) : new Date(m * 60000).toLocaleDateString('sv-SE', { weekday: 'short', timeZone: 'Europe/Stockholm' });
+    g += '<line x1="' + X(m) + '" x2="' + X(m) + '" y1="' + T + '" y2="' + (T + ih) + '" stroke="var(--line)"/><text x="' + X(m) + '" y="' + (H - 6) + '" text-anchor="middle">' + lbl + '</text>';
+  }
+  el.innerHTML = '<svg width="' + W + '" height="' + H + '" style="display:block;font-size:12px;fill:var(--mut)">' + g + '</svg>';
+  var ins = pts.filter(function (x) { return x[1] != null; }).map(function (x) { return x[1] / 10; });
+  var avg = ins.reduce(function (a, b) { return a + b; }, 0) / ins.length;
+  var onShare = pts.filter(function (x) { return x[2]; }).length / pts.length;
+  $('hstats').innerHTML = '<div class="card"><div class="row between" style="text-align:center">' +
+    '<div><div class="mut small">Snitt inne</div><b style="font-size:20px">' + deg(avg) + '°</b></div>' +
+    '<div><div class="mut small">Lägst</div><b style="font-size:20px">' + deg(Math.min.apply(null, ins)) + '°</b></div>' +
+    '<div><div class="mut small">Högst</div><b style="font-size:20px">' + deg(Math.max.apply(null, ins)) + '°</b></div>' +
+    '<div><div class="mut small">Pumpen på</div><b style="font-size:20px">' + Math.round(onShare * 100) + ' %</b></div></div></div>';
+}
+window.addEventListener('resize', function () { if (S.tab === 'history' && HIST.data) drawHist(); });
+
 function viewPrices() {
   var st = S.st, h = '<h1>Elpris</h1>';
   if (!st.keys.tibber) { render(h + '<div class="card"><p>Tibber är inte anslutet. En administratör kan lägga till det under Inställningar.</p></div>', true); return; }
@@ -1471,6 +1666,13 @@ function viewSettings() {
       '<div id="upd"></div>' +
       '<button class="full" onclick="checkUpd(this)">Sök efter uppdatering</button></div>';
 
+    h += '<div class="card"><h2>Varningar via mejl</h2>' +
+      '<p class="mut">Du får mejl om Sensibo slutar svara, elpriset saknas länge, det blir för kallt inne eller automatiken stannar. Och ett nytt mejl när det är löst.</p>' +
+      '<label>Mejladresser (högst 3, separera med komma)</label><input id="a_em" type="email" multiple autocapitalize="none" value="' + esc(c.alertEmails) + '">' +
+      numField('a_lt', 'Varna om det blir kallare än (°C inne, 0 = av)', c.alertLowTemp) +
+      '<button class="sec full" onclick="saveAlerts(this)">Spara</button>' +
+      '<button class="ghost full" onclick="busy(this, call(\'testMail\')).then(function(r){toast(\'Testmejl skickat till \' + r)})">Skicka testmejl</button></div>';
+
     var tr = st.triggers || {};
     h += '<div class="card"><h2>System</h2><p>Automatik var 15:e minut: ' + (tr.tick ? '✓ aktiv' : '✗ saknas') + '</p>' +
       '<button class="sec full" onclick="busy(this, call(\'ensureTriggers\'), \'Triggers skapade\').then(function(){refresh()})">Återskapa triggers</button>' +
@@ -1533,10 +1735,14 @@ function checkUpd(btn) {
       '<button class="full" onclick="doUpd(this)">' + (r.newer ? 'Uppdatera nu' : 'Installera om ändå') + '</button>';
   }).catch(function (e) { $('upd').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
 }
+function saveAlerts(btn) {
+  busy(btn, call('saveSettings', { alertEmails: val('a_em'), alertLowTemp: val('a_lt') }), 'Sparat').then(function () { refresh(); });
+}
 function doUpd(btn) {
   if (!confirm('Hämta senaste koden från GitHub och uppdatera appen?')) return;
   busy(btn, call('doUpdate')).then(function (r) {
     $('upd').innerHTML = '<p><b>Uppdaterad till ' + esc(r.version) + '!</b></p>' +
+      (r.needsAuth ? '<div class="banner">Den nya versionen behöver en ny behörighet. Öppna projektet på script.google.com, välj funktionen <b>setup</b> och tryck Kör, och godkänn. Annars stannar automatiken.</div>' : '') +
       (r.url ? '<a href="' + esc(r.url) + '" target="_top"><button class="full">Ladda om appen</button></a>' : '<p>Ladda om sidan.</p>');
   }).catch(function (e) { $('upd').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
 }
