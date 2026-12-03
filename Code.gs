@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -24,6 +24,7 @@ const DEFAULT_CFG = {
   lower: 2,                // sänkning vid dyrt elpris
   minTemp: 17,             // aldrig lägre än detta vid dyrt (värme)
   awayTemp: 16,            // borta-läge
+  fallbackTemp: 20,        // läget Elpris när elpris saknas
   cheapHours: 4,           // antal billigaste timmar per dygn
   expHours: 4,             // antal dyraste timmar per dygn
   lowerOnlyAbove: 0,       // sänk bara om priset är över X öre/kWh
@@ -586,14 +587,13 @@ function ensurePrices_(force) {
   const covers = function (pc, t) {
     return pc && pc.list.some(function (x) { return x[0] <= t && t < x[0] + pc.len; });
   };
-  // Hämtar bara när det behövs: normalt en gång per dygn efter 13:30, då morgondagens
-  // priser finns. Är de inte klara: nytt försök en gång i timmen. Efter fel: paus 30 min.
-  let need = force || !pc || pc.homeId !== cfg.homeId || !covers(pc, now);
-  if (!need) {
-    const hm = Utilities.formatDate(new Date(now), TZ, 'HH:mm');
-    const tomorrowKey = dayKey_(now + 864e5);
-    const hasTomorrow = pc.list.some(function (x) { return dayKey_(x[0]) === tomorrowKey; });
-    if (hm >= '13:30' && !hasTomorrow && now - pc.fetched > 60 * 60 * 1000) need = true;
+  // Hämtar bara när det behövs: en gång per dygn från kl. 18 (då finns morgondagens priser
+  // med god marginal). Saknas de: nytt försök en gång i timmen, aldrig oftare.
+  const fresh = !!pc && pc.homeId === cfg.homeId;
+  let need = force || !fresh;
+  if (!need && now - pc.fetched >= 60 * 60 * 1000) {
+    if (!covers(pc, now)) need = true;
+    else if (Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_FETCH_FROM_ && !hasTomorrow_(pc, now)) need = true;
   }
   if (!need) return pc;
   const cache = CacheService.getScriptCache();
@@ -603,10 +603,18 @@ function ensurePrices_(force) {
   }
   try { return fetchPrices_(cfg, now); }
   catch (e) {
-    cache.put('price_fail', '1', 30 * 60);
+    cache.put('price_fail', '1', 60 * 60);
     if (pc && covers(pc, now)) return pc;
     throw e;
   }
+}
+
+const PRICE_FETCH_FROM_ = '18:00';   // första försöket att hämta morgondagens priser
+const PRICE_ALERT_FROM_ = '22:00';   // mejla om morgondagens priser fortfarande saknas
+
+function hasTomorrow_(pc, now) {
+  const k = dayKey_(now + 864e5);
+  return !!pc && pc.list.some(function (x) { return dayKey_(x[0]) === k; });
 }
 
 function fetchPrices_(cfg, now) {
@@ -683,10 +691,10 @@ function desired_(cfg, pc, now) {
   if (cfg.mode === 'smart') {
     const plan = plan_(cfg, pc);
     const cur = pc ? planNow_(plan, pc.len, now) : null;
-    const t = cur ? cur[3] : cfg.comfort;
+    const t = cur ? cur[3] : cfg.fallbackTemp;
     return {
       ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, t) },
-      why: cur ? CLS_TXT_[cur[2]] : 'Elpris saknas – grundtemperatur'
+      why: cur ? CLS_TXT_[cur[2]] : 'Elpris saknas – reservtemperatur'
     };
   }
   return null;
@@ -900,9 +908,13 @@ function monitor_() {
   checkAlert_(al, 'sensibo', !!podErr || !!(pod && !pod.alive), 30,
     'Sensibo svarar inte',
     podErr ? 'Appen får inte kontakt med Sensibo: ' + podErr : 'Sensibo-enheten är offline. Kontrollera ström och wifi.');
-  checkAlert_(al, 'price', tibberOn && cfg.mode === 'smart' && !cur, 180,
+  const late = Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_ALERT_FROM_ && !hasTomorrow_(pc, now);
+  checkAlert_(al, 'price', tibberOn && cfg.mode === 'smart' && (!cur || late), 0,
     'Elpris saknas',
-    'Appen har inte kunnat hämta elpris från Tibber på flera timmar. Kontrollera Tibber-token under Inställningar. Pumpen går på grundtemperaturen så länge.');
+    (cur ? 'Morgondagens elpris har inte gått att hämta från Tibber (försökt varje timme sedan kl. ' + PRICE_FETCH_FROM_.slice(0, 2) + ').'
+         : 'Det finns inget elpris för just nu.') +
+    ' Appen fortsätter försöka en gång i timmen. Så länge priser saknas går pumpen på reservtemperaturen ' +
+    cfg.fallbackTemp + '° i läget Elpris. Kontrollera gärna Tibber-token under Inställningar.');
   const t = pod && pod.temp;
   checkAlert_(al, 'lowtemp', cfg.alertLowTemp > 0 && t != null && t < cfg.alertLowTemp, 30,
     'Kallt inne (' + (t != null ? String(Math.round(t * 10) / 10).replace('.', ',') : '?') + '°)',
@@ -1018,6 +1030,7 @@ function saveSettings_(p, user) {
   return withLock_(function () {
     const c = {};
     if (p.comfort !== undefined) c.comfort = num_(p.comfort, 10, 30, DEFAULT_CFG.comfort);
+    if (p.fallbackTemp !== undefined) c.fallbackTemp = num_(p.fallbackTemp, 10, 30, DEFAULT_CFG.fallbackTemp);
     if (p.boost !== undefined) c.boost = num_(p.boost, 0, 5, DEFAULT_CFG.boost);
     if (p.lower !== undefined) c.lower = num_(p.lower, 0, 10, DEFAULT_CFG.lower);
     if (p.minTemp !== undefined) c.minTemp = num_(p.minTemp, 8, 30, DEFAULT_CFG.minTemp);
@@ -1676,7 +1689,7 @@ function viewPrices() {
       '<p class="mut" style="margin:0">Snitt ' + kr(avg) + ' · lägst ' + kr(Math.min.apply(null, prices)) + ' · högst ' + kr(Math.max.apply(null, prices)) + ' kr/kWh</p>' +
       chartHtml(g, st.len) + '</div>';
   });
-  if (!Object.keys(groups).some(function (k) { return k !== today; })) h += '<p class="mut">Morgondagens priser hämtas strax efter kl. 13.</p>';
+  if (!Object.keys(groups).some(function (k) { return k !== today; })) h += '<p class="mut">Morgondagens priser hämtas från kl. 18.</p>';
   if (st.priceFetched) h += '<p class="mut small">Elpriset hämtades senast ' + fmtDT(st.priceFetched) + '. Det hämtas en gång per dygn.</p>';
   var now = Date.now();
   var rows = st.plan.filter(function (x) { return x[0] + st.len > now; }).slice(0, st.len < 3600000 ? 96 : 30);
@@ -1697,6 +1710,7 @@ function viewSettings() {
   h += '<div class="card"><h2>Temperaturer</h2>' +
     '<label>Pumpen används för</label><select id="s_pm"><option value="heat"' + (c.pumpMode === 'heat' ? ' selected' : '') + '>Värme</option><option value="cool"' + (c.pumpMode === 'cool' ? ' selected' : '') + '>Kyla</option></select>' +
     numField('s_comfort', 'Grundtemperatur (°C)', c.comfort) +
+    numField('s_fb', 'Reservtemperatur om elpris saknas (°C)', c.fallbackTemp) +
     numField('s_boost', 'Höj så här mycket när elen är billig (°C)', c.boost) +
     numField('s_lower', 'Sänk så här mycket när elen är dyr (°C)', c.lower) +
     numField('s_min', 'Aldrig lägre än (°C, värme)', c.minTemp) +
@@ -1772,7 +1786,7 @@ function drawUsers(list) {
 
 function saveSettings(btn) {
   busy(btn, call('saveSettings', {
-    pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'),
+    pumpMode: val('s_pm'), comfort: val('s_comfort'), fallbackTemp: val('s_fb'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'),
     awayTemp: val('s_away'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
     coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), overrideHours: val('s_oh'), respectExternal: $('s_re').checked
   }), 'Sparat').then(function () { refresh(); });

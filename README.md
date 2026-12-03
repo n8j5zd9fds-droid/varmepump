@@ -33,9 +33,11 @@ och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigr�
 Övrig tid gäller grundtemperaturen. Automatiken läser av rumstemperaturen och pumpen var 5:e minut
 och skickar bara kommandon till pumpen när något behöver ändras.
 
-Elpriset hämtas **en gång per dygn**, strax efter 13:30 när morgondagens priser finns. Då har appen
-priser för resten av dagen och hela morgondagen. Är Tibber sena görs ett nytt försök en gång i timmen,
-och vid fel väntar appen 30 minuter innan den försöker igen. När du öppnar appen visas senaste
+Elpriset hämtas **en gång per dygn**, kl. 18:00 (morgondagens priser publiceras runt kl. 13, så det
+finns god marginal). Då har appen priser för resten av dagen och hela morgondagen. Lyckas det inte görs
+ett nytt försök en gång i timmen – aldrig oftare. Saknas morgondagens priser fortfarande kl. 22 får du
+ett mejl (och ett till när de kommit). Finns inget pris när dygnet börjar går pumpen i läget Elpris på
+**reservtemperaturen** (standard 20°, ändras under Inställningar) tills priserna kommer. När du öppnar appen visas senaste
 avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
 
 Lägen: **Elpris** (automatik), **Manuell** (appen rör inget), **Borta** (fast låg temperatur), **Av**.
@@ -55,7 +57,7 @@ Fliken **Historik** visar innetemperatur, inställd temperatur och elpris för s
 
 Under *Inställningar → Varningar via mejl* anger du upp till 3 mejladresser. Du får mejl när
 - Sensibo inte svarar eller enheten är offline (efter 30 min),
-- elpriset inte gått att hämta på 3 timmar (i läget Elpris),
+- morgondagens elpris fortfarande saknas kl. 22 (i läget Elpris),
 - det varit kallare inne än din gräns i 30 min (standard 15°, 0 = av),
 - automatiken har stannat (kontrolleras varje natt, triggers återskapas automatiskt),
 
@@ -78,6 +80,6 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 
 ## Kvoter och data
 
-288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo vardera, plus ett anrop till Tibber
+288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo vardera, plus normalt ett anrop till Tibber
 per dygn: cirka 300 av 20 000 tillåtna UrlFetch per dygn. Triggertiden blir runt 5–10 minuter av 90.
 Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.
