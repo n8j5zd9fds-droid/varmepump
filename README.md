@@ -30,8 +30,13 @@ Använd Chrome på telefonen och välj **⋮ → Datorversion** på script.googl
 
 Varje dygn markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
 och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigräns).
-Övrig tid gäller grundtemperaturen. Automatiken körs var 15:e minut och skickar bara
-kommandon till pumpen när något behöver ändras.
+Övrig tid gäller grundtemperaturen. Automatiken läser av rumstemperaturen och pumpen var 5:e minut
+och skickar bara kommandon till pumpen när något behöver ändras.
+
+Elpriset hämtas **en gång per dygn**, strax efter 13:30 när morgondagens priser finns. Då har appen
+priser för resten av dagen och hela morgondagen. Är Tibber sena görs ett nytt försök en gång i timmen,
+och vid fel väntar appen 30 minuter innan den försöker igen. När du öppnar appen visas senaste
+avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
 
 Lägen: **Elpris** (automatik), **Manuell** (appen rör inget), **Borta** (fast låg temperatur), **Av**.
 
@@ -71,7 +76,8 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
 **Glömt lösenordet?** I redigeraren: *Projektinställningar → Skriptegenskaper* → ta bort egenskapen `users`.
 Kör sedan `setup` igen för att få en ny installationskod. Övriga inställningar finns kvar.
 
-## Kvoter
+## Kvoter och data
 
-Ungefär 96 körningar per dygn med 1–2 nätverksanrop vardera (några hundra UrlFetch per dygn av 20 000).
-Triggertiden blir några minuter per dygn av 90.
+288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo vardera, plus ett anrop till Tibber
+per dygn: cirka 300 av 20 000 tillåtna UrlFetch per dygn. Triggertiden blir runt 5–10 minuter av 90.
+Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.

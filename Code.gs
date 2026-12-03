@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -68,10 +68,14 @@ function setup() {
   console.log(url ? 'Appens adress: ' + url : 'Appen är inte driftsatt ännu (Driftsätt → Ny driftsättning → Webbapp).');
 }
 
-/** Tidsstyrd trigger var 15:e minut. */
+/** Tidsstyrd trigger var 5:e minut. */
 function tick() {
   const st = getJson_('state', {});
   if (st.lastTick && Date.now() - st.lastTick < 60 * 1000) return; // skydd mot spam
+  // Efter en uppdatering: skapa om triggers om schemat ändrats.
+  if (props_().getProperty('ver') !== APP_VERSION) {
+    try { ensureTriggers_(); props_().setProperty('ver', APP_VERSION); } catch (e) {}
+  }
   try {
     withLock_(function () {
       runAutomation_('auto');
@@ -132,7 +136,7 @@ const PUBLIC_ACTIONS_ = {
 };
 
 const ACTIONS_ = {
-  status:        { fn: function (p, u) { return status_(u); } },
+  status:        { fn: function (p, u) { return status_(u, p); } },
   setMode:       { fn: function (p, u) { return setMode_(p, u); } },
   manual:        { fn: function (p, u) { return manual_(p, u); } },
   resume:        { fn: function (p, u) { return resume_(u); } },
@@ -466,12 +470,20 @@ function selectPod_(p, me) {
   return { id: pod.id, name: pod.name };
 }
 
-function getPod_(id, fresh) {
+/**
+ * Läser pumpens status. maxAge: true = alltid färskt, ett tal = högst så många ms gammalt,
+ * annars används senaste avläsningen (automatiken läser var 5:e minut).
+ */
+function getPod_(id, maxAge) {
   const cache = CacheService.getScriptCache();
   const ck = 'pod_' + id;
-  if (!fresh) {
+  const limit = maxAge === true ? 0 : (typeof maxAge === 'number' ? maxAge : 6 * 60 * 1000);
+  if (limit > 0) {
     const c = cache.get(ck);
-    if (c) return JSON.parse(c);
+    if (c) {
+      const cp = JSON.parse(c);
+      if (Date.now() - (cp.at || 0) <= limit) return cp;
+    }
   }
   const r = sensibo_('get', '/pods/' + encodeURIComponent(id) + '?fields=acState,measurements,room,connectionStatus');
   const pod = {
@@ -479,9 +491,10 @@ function getPod_(id, fresh) {
     acState: r.acState || {},
     temp: r.measurements ? r.measurements.temperature : null,
     hum: r.measurements ? r.measurements.humidity : null,
-    alive: r.connectionStatus ? r.connectionStatus.isAlive !== false : true
+    alive: r.connectionStatus ? r.connectionStatus.isAlive !== false : true,
+    at: Date.now()
   };
-  cache.put(ck, JSON.stringify(pod), 20);
+  cache.put(ck, JSON.stringify(pod), 15 * 60);
   return pod;
 }
 
@@ -573,15 +586,30 @@ function ensurePrices_(force) {
   const covers = function (pc, t) {
     return pc && pc.list.some(function (x) { return x[0] <= t && t < x[0] + pc.len; });
   };
+  // Hämtar bara när det behövs: normalt en gång per dygn efter 13:30, då morgondagens
+  // priser finns. Är de inte klara: nytt försök en gång i timmen. Efter fel: paus 30 min.
   let need = force || !pc || pc.homeId !== cfg.homeId || !covers(pc, now);
   if (!need) {
-    const hour = Number(Utilities.formatDate(new Date(now), TZ, 'H'));
+    const hm = Utilities.formatDate(new Date(now), TZ, 'HH:mm');
     const tomorrowKey = dayKey_(now + 864e5);
     const hasTomorrow = pc.list.some(function (x) { return dayKey_(x[0]) === tomorrowKey; });
-    if (hour >= 13 && !hasTomorrow && now - pc.fetched > 30 * 60 * 1000) need = true;
+    if (hm >= '13:30' && !hasTomorrow && now - pc.fetched > 60 * 60 * 1000) need = true;
   }
   if (!need) return pc;
+  const cache = CacheService.getScriptCache();
+  if (!force && cache.get('price_fail')) {
+    if (pc && covers(pc, now)) return pc;
+    throw new Error('Tibber svarade inte – nytt försök om en stund');
+  }
+  try { return fetchPrices_(cfg, now); }
+  catch (e) {
+    cache.put('price_fail', '1', 30 * 60);
+    if (pc && covers(pc, now)) return pc;
+    throw e;
+  }
+}
 
+function fetchPrices_(cfg, now) {
   const q = 'query($id: ID!) { viewer { home(id: $id) { currentSubscription { priceInfo { ' +
     'today { total startsAt level } tomorrow { total startsAt level } } } } } }';
   const d = tibber_(q, { id: cfg.homeId });
@@ -595,7 +623,7 @@ function ensurePrices_(force) {
   let len = 3600 * 1000;
   for (let i = 1; i < list.length; i++) len = Math.min(len, list[i][0] - list[i - 1][0]);
   if (!(len > 0)) len = 3600 * 1000;
-  pc = { fetched: now, homeId: cfg.homeId, len: len, list: list };
+  const pc = { fetched: now, homeId: cfg.homeId, len: len, list: list };
   setJson_('prices', pc);
   return pc;
 }
@@ -860,7 +888,7 @@ function monitor_() {
   if (!isConfigured_(cfg)) return;
   const now = Date.now();
   let pod = null, podErr = '';
-  try { pod = getPod_(cfg.podId, false); } catch (e) { podErr = cleanErr_(e); }
+  try { pod = getPod_(cfg.podId, 60 * 1000); } catch (e) { podErr = cleanErr_(e); }
   const pc = getJson_('prices', null);
   const cur = pc ? planNow_(pc.list.map(function (x) { return [x[0], x[1]]; }), pc.len, now) : null;
   const st = getJson_('state', {});
@@ -888,7 +916,7 @@ function monitor_() {
 function addHistory_(now, pod, ore) {
   const h = getJson_('hist', []);
   const m = Math.round(now / 60000);
-  if (h.length && m - h[h.length - 1][0] < 10) return;
+  if (h.length && m - h[h.length - 1][0] < 14) return; // en punkt per kvart räcker
   const ac = pod.acState || {};
   h.push([
     m,
@@ -952,7 +980,8 @@ function testMail_() {
  *  Status och inställningar
  * ============================================================ */
 
-function status_(user) {
+function status_(user, p) {
+  p = p || {};
   const cfg = cfg_();
   const st = getJson_('state', {});
   const now = Date.now();
@@ -967,12 +996,13 @@ function status_(user) {
     pod: null, podErr: '', plan: [], len: 3600000, priceErr: '', now: null, desired: null
   };
   if (out.configured) {
-    try { out.pod = getPod_(cfg.podId, false); } catch (e) { out.podErr = cleanErr_(e); }
+    try { out.pod = getPod_(cfg.podId, p.fresh ? true : undefined); } catch (e) { out.podErr = cleanErr_(e); }
   }
   let pc = null;
   try { pc = ensurePrices_(false); } catch (e) { out.priceErr = cleanErr_(e); pc = getJson_('prices', null); }
   if (pc) {
     out.len = pc.len;
+    out.priceFetched = pc.fetched;
     const todayKey = dayKey_(now);
     const plan = plan_(cfg, pc);
     out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
@@ -1071,7 +1101,7 @@ function ensureTriggers_() {
     const f = t.getHandlerFunction();
     if (f === 'tick' || f === 'dailyCleanup') ScriptApp.deleteTrigger(t);
   });
-  ScriptApp.newTrigger('tick').timeBased().everyMinutes(15).create();
+  ScriptApp.newTrigger('tick').timeBased().everyMinutes(5).create();
   ScriptApp.newTrigger('dailyCleanup').timeBased().atHour(3).everyDays(1).inTimezone(TZ).create();
 }
 
@@ -1388,7 +1418,7 @@ function doFirst(ev) {
 
 /* ---------- Data ---------- */
 function refresh(btn) {
-  var p = call('status');
+  var p = call('status', btn ? { fresh: true } : {});
   if (btn) busy(btn, p);
   return p.then(function (st) {
     S.st = st;
@@ -1422,7 +1452,7 @@ function viewHome() {
   if (st.podErr) h += '<div class="banner">' + esc(st.podErr) + '</div>';
   if (pod && !pod.alive) h += '<div class="banner">Sensibo-enheten verkar vara offline.</div>';
   h += '<div class="card"><div class="row between"><div><div class="big">' + deg(pod && pod.temp) + '°</div>' +
-    '<div class="mut">Inne' + (pod && pod.hum != null ? ' · ' + Math.round(pod.hum) + ' % luftfuktighet' : '') + '</div></div>' +
+    '<div class="mut">Inne' + (pod && pod.hum != null ? ' · ' + Math.round(pod.hum) + ' %' : '') + (pod && pod.at ? ' · ' + fmtT(pod.at) : '') + '</div></div>' +
     '<div style="text-align:right"><div style="font-size:20px;font-weight:700">' + (ac.on ? esc(MODES[ac.mode] || ac.mode) + ' ' + deg(ac.targetTemperature) + '°' : 'Av') + '</div>' +
     '<div class="mut">Pumpen just nu</div></div></div></div>';
 
@@ -1646,7 +1676,8 @@ function viewPrices() {
       '<p class="mut" style="margin:0">Snitt ' + kr(avg) + ' · lägst ' + kr(Math.min.apply(null, prices)) + ' · högst ' + kr(Math.max.apply(null, prices)) + ' kr/kWh</p>' +
       chartHtml(g, st.len) + '</div>';
   });
-  if (!Object.keys(groups).some(function (k) { return k !== today; })) h += '<p class="mut">Morgondagens priser kommer normalt efter kl. 13.</p>';
+  if (!Object.keys(groups).some(function (k) { return k !== today; })) h += '<p class="mut">Morgondagens priser hämtas strax efter kl. 13.</p>';
+  if (st.priceFetched) h += '<p class="mut small">Elpriset hämtades senast ' + fmtDT(st.priceFetched) + '. Det hämtas en gång per dygn.</p>';
   var now = Date.now();
   var rows = st.plan.filter(function (x) { return x[0] + st.len > now; }).slice(0, st.len < 3600000 ? 96 : 30);
   h += '<div class="card"><h2>Plan</h2><ul class="list">' + rows.map(function (x) {
@@ -1715,7 +1746,7 @@ function viewSettings() {
       '<button class="ghost full" onclick="busy(this, call(\'testMail\')).then(function(r){toast(\'Testmejl skickat till \' + r)})">Skicka testmejl</button></div>';
 
     var tr = st.triggers || {};
-    h += '<div class="card"><h2>System</h2><p>Automatik var 15:e minut: ' + (tr.tick ? '✓ aktiv' : '✗ saknas') + '</p>' +
+    h += '<div class="card"><h2>System</h2><p>Automatik var 5:e minut: ' + (tr.tick ? '✓ aktiv' : '✗ saknas') + '</p>' +
       '<button class="sec full" onclick="busy(this, call(\'ensureTriggers\'), \'Triggers skapade\').then(function(){refresh()})">Återskapa triggers</button>' +
       '<button class="sec full" onclick="busy(this, call(\'runNow\')).then(function(m){toast(m);refresh()})">Kör automatiken nu</button></div>';
   }
@@ -1824,7 +1855,7 @@ function viewGuide() {
   } else {
     h += '<div class="card"><h2>4. Klart!</h2>' +
       '<p>Pump: <b>' + esc(c.podName) + '</b><br>Tibber: <b>' + esc(c.homeName || 'inte ansluten') + '</b></p>' +
-      '<p class="mut">När du trycker på Starta skapas automatiken som körs var 15:e minut, och läget sätts till ' + (c.homeId ? '<b>Elpris</b>' : '<b>Manuell</b>') + '.</p>' +
+      '<p class="mut">När du trycker på Starta skapas automatiken som körs var 5:e minut, och läget sätts till ' + (c.homeId ? '<b>Elpris</b>' : '<b>Manuell</b>') + '.</p>' +
       '<p class="mut">Lägg till fler personer (t.ex. din partner) under Inställningar → Användare.</p>' +
       '<button class="full" onclick="finish(this)">Starta</button></div>';
   }
@@ -1885,10 +1916,10 @@ function finish(btn) {
   busy(btn, call('finishSetup'), 'Klart! Automatiken är igång.').then(function () { S.guide = null; S.tab = 'home'; refresh(); });
 }
 
-/* Uppdatera hem-vyn varje minut när appen är synlig */
+/* Uppdatera hem-vyn var 5:e minut när appen är synlig (samma takt som automatiken läser av) */
 setInterval(function () {
   if (document.visibilityState === 'visible' && T && S.st && !S.guide && S.tab === 'home' && !S.draftDirty) refresh();
-}, 60000);
+}, 5 * 60000);
 document.addEventListener('visibilitychange', function () {
   if (document.visibilityState === 'visible' && T && S.st && !S.guide && S.tab === 'home') refresh();
 });
