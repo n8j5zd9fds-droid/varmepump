@@ -1115,7 +1115,7 @@ a{color:var(--acc)}
 .center{text-align:center;padding:60px 0;color:var(--mut)}
 .coldbtn{display:flex;align-items:center;gap:10px;width:100%;margin:0 0 14px;background:#2563eb;color:#fff;font-size:18px;min-height:56px;border-radius:var(--r)}
 .coldbtn svg{width:24px;height:24px;flex:0 0 auto}.coldbtn span{margin-left:auto;font-size:14px;font-weight:500;opacity:.9}
-.card.cold{background:#2563eb;color:#fff}.card.cold .mut{color:#dbeafe}.card.cold button.sec{background:rgba(255,255,255,.2);color:#fff}.card.cold button.danger{color:#fff;border-color:rgba(255,255,255,.5)}
+.card.cold{background:#2563eb;color:#fff}.card.cold button{white-space:nowrap;padding:10px 14px}.card.cold .mut{color:#dbeafe}.card.cold button.sec{background:rgba(255,255,255,.2);color:#fff}.card.cold button.danger{color:#fff;border-color:rgba(255,255,255,.5)}
 @media (prefers-color-scheme:dark){.coldbtn,.card.cold{background:#1d4ed8}}
 </style>
 </head>
