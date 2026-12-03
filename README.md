@@ -40,7 +40,9 @@ ett mejl (och ett till när de kommit). Finns inget pris när dygnet börjar gå
 **reservtemperaturen** (standard 20°, ändras under Inställningar) tills priserna kommer. När du öppnar appen visas senaste
 avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
 
-Lägen: **Elpris** (automatik), **Manuell** (appen rör inget), **Borta** (fast låg temperatur), **Av**.
+Lägen: **Elpris** (automatik), **Manuell** (du styr pumpen själv), **Borta** (fast låg temperatur), **Av**.
+Knapparna − och + på startsidan ändrar grundtemperaturen i läget Elpris, borta-temperaturen i läget
+Borta och pumpen direkt i läget Manuell. Ändringen skickas automatiskt en sekund efter sista trycket.
 
 **Jag fryser / Jag svettas** – två stora knappar på startsidan. *Jag fryser* höjer temperaturen
 (standard +2° över grundtemperaturen) och *Jag svettas* sänker den (standard −2°) i en begränsad tid

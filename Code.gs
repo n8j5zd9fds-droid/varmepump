@@ -7,7 +7,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
@@ -1368,9 +1368,13 @@ function busy(btn, promise, okMsg) {
 }
 
 function render(html, showNav) {
+  // Samma vy som förut (t.ex. efter + eller −): behåll scrollpositionen.
+  var key = (T ? S.tab : 'out') + (S.guide ? 'g' + S.guide.step : '');
+  var y = window.scrollY;
   $('app').innerHTML = html;
   $('nav').innerHTML = showNav ? navHtml() : '';
-  window.scrollTo(0, 0);
+  window.scrollTo(0, key === S.viewKey ? y : 0);
+  S.viewKey = key;
 }
 
 var ICONS = {
@@ -1435,7 +1439,7 @@ function refresh(btn) {
   if (btn) busy(btn, p);
   return p.then(function (st) {
     S.st = st;
-    if (!S.draftDirty) S.draft = null;
+    if (!S.draftDirty) { S.draft = null; S.tdraft = null; }
     if (st.me.a && !st.configured && !S.guide) S.guide = { step: 1 };
     draw();
   }).catch(function (e) {
@@ -1489,9 +1493,8 @@ function viewHome() {
   var modes = [['smart', 'Elpris'], ['manual', 'Manuell'], ['away', 'Borta'], ['off', 'Av']];
   h += '<div class="card"><h2>Läge</h2><div class="seg">' + modes.map(function (m) {
     return '<button class="' + (c.mode === m[0] ? 'on' : '') + '" onclick="setMode(\'' + m[0] + '\', this)">' + m[1] + '</button>';
-  }).join('') + '</div><p class="mut" style="margin:10px 0 0">' + modeHelp(c) + '</p>';
-  if (st.desired) h += '<p style="margin:8px 0 0"><b>' + esc(st.desired.why) + '</b> → ' + esc(st.desired.text) + '</p>';
-  h += '</div>';
+  }).join('') + '</div>' + modeControl(st) + '</div>';
+  if (c.mode === 'manual') h += manualCard();
 
   if (st.now) {
     h += '<div class="card"><div class="row between"><div><div class="mut">Elpris nu</div><div style="font-size:26px;font-weight:700">' + kr(st.now[1]) + ' kr/kWh</div></div>' +
@@ -1501,16 +1504,58 @@ function viewHome() {
     h += '<div class="card"><p class="mut">Inget elpris tillgängligt just nu.' + (st.priceErr ? ' ' + esc(st.priceErr) : '') + '</p></div>';
   }
 
-  h += manualCard();
   if (st.state.msg) h += '<p class="mut small">Senaste körning ' + (st.state.lastTick ? fmtT(st.state.lastTick) : '') + ': ' + esc(st.state.msg) + '</p>';
   render(h, true);
 }
 
-function modeHelp(c) {
-  if (c.mode === 'smart') return 'Grundtemperatur ' + deg(c.comfort) + '°. Höjs ' + deg(c.boost) + '° när elen är billig och sänks ' + deg(c.lower) + '° när den är dyr.';
-  if (c.mode === 'manual') return 'Appen styr inte pumpen automatiskt. Ändra själv nedan.';
-  if (c.mode === 'away') return 'Håller ' + deg(c.awayTemp) + '° medan ni är borta.';
-  return 'Pumpen hålls avstängd.';
+/* Läget styr vilken temperatur − och + ändrar:
+   Elpris = grundtemperaturen, Borta = borta-temperaturen, Manuell = pumpen direkt. */
+function modeControl(st) {
+  var c = st.cfg, h = '';
+  if (c.mode === 'smart' || c.mode === 'away') {
+    var key = c.mode === 'smart' ? 'comfort' : 'awayTemp';
+    if (S.tdraft == null || S.tdraftKey !== key) { S.tdraft = c[key]; S.tdraftKey = key; }
+    var b = S.tdraft;
+    h += '<label>' + (c.mode === 'smart' ? 'Grundtemperatur' : 'Temperatur medan ni är borta') + '</label>' +
+      '<div class="stepper"><button class="sec" onclick="stepBase(-1)" aria-label="Sänk">−</button><div class="val">' + deg(b) + '°</div>' +
+      '<button class="sec" onclick="stepBase(1)" aria-label="Höj">+</button></div>';
+    if (c.mode === 'smart') {
+      var heat = c.pumpMode !== 'cool';
+      var cheap = heat ? b + c.boost : b - c.boost, dear = heat ? Math.max(c.minTemp, b - c.lower) : b + c.lower;
+      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(cheap) + '° · normal ' + deg(b) + '° · dyr el ' + deg(dear) + '°</p>';
+    }
+    h += '<p id="sendst" class="small" style="margin:6px 0 0;text-align:center;min-height:1.4em;color:var(--acc)">' + esc(S.sendMsg || '') + '</p>';
+  } else if (c.mode === 'manual') {
+    h += '<p class="mut" style="margin:10px 0 0">Appen styr inte pumpen automatiskt. Ställ in den här nedanför.</p>';
+  } else {
+    h += '<p class="mut" style="margin:10px 0 0">Pumpen hålls avstängd.</p>';
+  }
+  if (st.desired && c.mode !== 'manual') h += '<p style="margin:8px 0 0"><b>' + esc(st.desired.why) + '</b> → ' + esc(st.desired.text) + '</p>';
+  return h;
+}
+
+/* Skickar ändringen en sekund efter sista trycket, så att flera tryck blir ett anrop. */
+function later(fn) {
+  S.draftDirty = true;
+  clearTimeout(S.sendT);
+  S.sendT = setTimeout(fn, 1000);
+}
+function done(msg) {
+  S.draftDirty = false; S.sendMsg = msg;
+  return refresh().then(function () {
+    setTimeout(function () { S.sendMsg = ''; var el = $('sendst'); if (el) el.textContent = ''; }, 3000);
+  });
+}
+function failed(e) { S.draftDirty = false; S.sendMsg = ''; toast(e.message); refresh(); }
+
+function stepBase(dir) {
+  var v = Math.min(30, Math.max(10, S.tdraft + dir));
+  if (v === S.tdraft) return;
+  S.tdraft = v; S.sendMsg = 'Sparas…'; viewHome();
+  later(function () {
+    var p = {}; p[S.tdraftKey] = S.tdraft;
+    call('saveSettings', p).then(function () { return done('Sparat ✓ Pumpen är uppdaterad'); }).catch(failed);
+  });
 }
 
 function quick(dir, on, btn) {
@@ -1527,36 +1572,39 @@ function manualCard() {
   var d = S.draft, mc = caps[d.mode] || { t: [], f: [] };
   if (mc.t.length && (d.t == null || mc.t.indexOf(d.t) < 0)) d.t = nearest(mc.t, d.t == null ? 21 : d.t);
   if (mc.f.length && mc.f.indexOf(d.fan) < 0) d.fan = mc.f.indexOf('auto') >= 0 ? 'auto' : mc.f[0];
-  var h = '<div class="card"><h2>Styr manuellt</h2>';
-  h += '<div class="seg" style="grid-template-columns:1fr 1fr"><button class="' + (d.on ? 'on' : '') + '" onclick="S.draft.on=true;S.draftDirty=true;viewHome()">På</button>' +
-    '<button class="' + (!d.on ? 'on' : '') + '" onclick="S.draft.on=false;S.draftDirty=true;viewHome()">Av</button></div>';
+  var h = '<div class="card"><h2>Styr pumpen</h2>';
+  h += '<div class="seg" style="grid-template-columns:1fr 1fr"><button class="' + (d.on ? 'on' : '') + '" onclick="S.draft.on=true;manualChanged()">På</button>' +
+    '<button class="' + (!d.on ? 'on' : '') + '" onclick="S.draft.on=false;manualChanged()">Av</button></div>';
   if (d.on) {
-    h += '<label>Driftläge</label><select onchange="S.draft.mode=this.value;S.draftDirty=true;viewHome()">' + Object.keys(caps).map(function (m) {
+    h += '<label>Driftläge</label><select onchange="S.draft.mode=this.value;manualChanged()">' + Object.keys(caps).map(function (m) {
       return '<option value="' + esc(m) + '"' + (m === d.mode ? ' selected' : '') + '>' + esc(MODES[m] || m) + '</option>';
     }).join('') + '</select>';
     if (mc.t.length) {
       h += '<label>Temperatur</label><div class="stepper"><button class="sec" onclick="stepT(-1)">−</button><div class="val">' + deg(d.t) + '°</div><button class="sec" onclick="stepT(1)">+</button></div>';
     }
     if (mc.f.length) {
-      h += '<label>Fläkt</label><select onchange="S.draft.fan=this.value;S.draftDirty=true">' + mc.f.map(function (f) {
+      h += '<label>Fläkt</label><select onchange="S.draft.fan=this.value;manualChanged()">' + mc.f.map(function (f) {
         return '<option value="' + esc(f) + '"' + (f === d.fan ? ' selected' : '') + '>' + esc(FANS[f] || f) + '</option>';
       }).join('') + '</select>';
     }
   }
-  h += '<button class="full" onclick="sendManual(this)">Skicka till pumpen</button>';
-  if (st.cfg.mode !== 'manual' && st.cfg.overrideHours > 0) h += '<p class="mut small">Automatiken pausas i ' + deg(st.cfg.overrideHours) + ' h efter en manuell ändring.</p>';
+  h += '<p id="sendst" class="small" style="margin:12px 0 0;text-align:center;min-height:1.4em;color:var(--acc)">' + esc(S.sendMsg || 'Ändringar skickas till pumpen direkt.') + '</p>';
   return h + '</div>';
 }
 function nearest(arr, t) { var b = arr[0]; arr.forEach(function (v) { if (Math.abs(v - t) < Math.abs(b - t)) b = v; }); return b; }
 function stepT(dir) {
   var mc = (S.st.caps || {})[S.draft.mode]; if (!mc || !mc.t.length) return;
   var i = mc.t.indexOf(S.draft.t) + dir; if (i < 0 || i >= mc.t.length) return;
-  S.draft.t = mc.t[i]; S.draftDirty = true; viewHome();
+  S.draft.t = mc.t[i]; manualChanged();
 }
-function sendManual(btn) {
+function manualChanged() {
+  S.sendMsg = 'Skickas…'; viewHome();
+  later(sendManual);
+}
+function sendManual() {
   var d = S.draft;
   var p = d.on ? { on: true, mode: d.mode, t: d.t, fan: d.fan } : { on: false };
-  busy(btn, call('manual', p), 'Skickat till pumpen').then(function () { S.draft = null; S.draftDirty = false; refresh(); });
+  call('manual', p).then(function () { S.draft = null; return done('Skickat till pumpen ✓'); }).catch(failed);
 }
 
 /* ---------- Elpris ---------- */
