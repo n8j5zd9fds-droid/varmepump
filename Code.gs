@@ -7,11 +7,11 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
-const SESSION_DAYS = 30;
+const SESSION_DAYS = 90; // förlängs automatiskt varje dag appen används
 const PBKDF2_ITER = 3000;
 const MAX_LOG = 60;
 
@@ -44,8 +44,12 @@ const DEFAULT_CFG = {
  *  Ingångar
  * ============================================================ */
 
-function doGet() {
-  return HtmlService.createHtmlOutput(HTML_)
+function doGet(e) {
+  // ?k=<token> i adressen: inloggningen följer med adressen (Safari raderar lagring i appens ram).
+  const k = e && e.parameter && e.parameter.k;
+  const boot = { k: (typeof k === 'string' && /^[0-9a-f]{64}$/.test(k)) ? k : '', url: ScriptApp.getService().getUrl() || '' };
+  const html = HTML_.replace('/*BOOT*/', function () { return 'BOOT = ' + JSON.stringify(boot).replace(/</g, '\\u003c') + ';'; });
+  return HtmlService.createHtmlOutput(html)
     .setTitle('Värmepumpen')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
 }
@@ -287,9 +291,12 @@ function auth_(token) {
   const key = sessionKey_(token);
   const s = getJson_(key, null);
   if (!s) return null;
-  if (s.exp < Date.now()) { props_().deleteProperty(key); return null; }
+  const now = Date.now();
+  if (s.exp < now) { props_().deleteProperty(key); return null; }
   const u = getJson_('users', {})[s.u];
   if (!u) { props_().deleteProperty(key); return null; }
+  // Glidande utgång: används appen förlängs sessionen (högst en skrivning per dygn).
+  if (s.exp - now < (SESSION_DAYS - 1) * 864e5) { s.exp = now + SESSION_DAYS * 864e5; setJson_(key, s); }
   return { id: s.u, n: u.n, a: !!u.a, key: key };
 }
 
@@ -1402,8 +1409,11 @@ a{color:var(--acc)}
 <div id="app"><div class="center"><span class="spin"></span></div></div>
 <div id="nav"></div>
 <script>
+var BOOT = { k: '', url: '' };
+/*BOOT*/
 var T = null;
 try { T = localStorage.getItem('vp_token'); } catch (e) {}
+if (BOOT.k) T = BOOT.k;
 var S = { tab: 'home', st: null, draft: null, guide: null, timer: null };
 
 function store(t) { T = t; try { if (t) localStorage.setItem('vp_token', t); else localStorage.removeItem('vp_token'); } catch (e) {} }
@@ -1489,9 +1499,23 @@ function viewLogin(msg) {
 function doLogin(ev) {
   ev.preventDefault();
   busy($('lbtn'), call('login', { name: val('ln'), password: val('lp') })).then(function (r) {
-    store(r.token); S.tab = 'home'; refresh();
+    store(r.token); S.tab = 'home'; keepLogin(refresh);
   }).catch(function (e) { $('lerr').textContent = e.message; });
 }
+
+/* Adress med inloggningen i, så att den överlever att Safari rensar lagringen. */
+function keepUrl() { return BOOT.url ? BOOT.url + '?k=' + encodeURIComponent(T) : ''; }
+function keepLogin(next) {
+  if (!BOOT.url || BOOT.k === T) return next();
+  render('<h1>Du är inloggad</h1><div class="card"><h2>Förbli inloggad</h2>' +
+    '<p>Tryck <b>Fortsätt</b> så sparas inloggningen i appens adress. Då är du inloggad tills du loggar ut – även när Safari stängts eller telefonen startats om.</p>' +
+    '<p class="mut">Lägg sedan till appen på hemskärmen: <b>Dela → Lägg till på hemskärmen</b>.</p>' +
+    '<a href="' + esc(keepUrl()) + '" target="_top"><button class="full">Fortsätt</button></a>' +
+    '<button class="ghost full" onclick="keepSkip()">Inte nu</button>' +
+    '<p class="mut small">Dela inte den här adressen – den loggar in som dig. Ge andra appens vanliga adress så loggar de in med eget lösenord.</p></div>');
+  S.keepNext = next;
+}
+function keepSkip() { var n = S.keepNext; S.keepNext = null; if (n) n(); }
 
 function viewFirst() {
   render('<h1>Välkommen!</h1><div class="card"><h2>Skapa ditt konto</h2>' +
@@ -1506,7 +1530,7 @@ function doFirst(ev) {
   ev.preventDefault();
   if (val('fp') !== val('fp2')) { $('ferr').textContent = 'Lösenorden matchar inte'; return; }
   busy($('fbtn'), call('createFirstUser', { code: val('fc'), name: val('fn'), password: val('fp') })).then(function (r) {
-    store(r.token); S.guide = { step: 1 }; refresh();
+    store(r.token); S.guide = { step: 1 }; keepLogin(refresh);
   }).catch(function (e) { $('ferr').textContent = e.message; });
 }
 
@@ -1857,6 +1881,9 @@ function viewSettings() {
     '<label>Nuvarande lösenord</label><input id="pw0" type="password" autocomplete="current-password">' +
     '<label>Nytt lösenord (minst 8 tecken)</label><input id="pw1" type="password" autocomplete="new-password">' +
     '<button class="sec full" onclick="changePw(this)">Byt lösenord</button>' +
+    (BOOT.url && BOOT.k !== T ? '<p class="mut" style="margin-top:14px">Blir du utloggad när Safari stängs? Spara inloggningen i adressen och lägg sedan appen på hemskärmen.</p>' +
+      '<a href="' + esc(keepUrl()) + '" target="_top"><button class="sec full">Håll mig inloggad på den här telefonen</button></a>' : '') +
+    (BOOT.k && BOOT.k === T ? '<p class="mut small" style="margin-top:14px">Inloggningen är sparad i adressen. Dela inte den adressen. Logga ut avslutar den.</p>' : '') +
     '<button class="danger full" onclick="logout(this)">Logga ut</button></div>';
 
   if (a) {
@@ -1924,7 +1951,7 @@ function changePw(btn) {
   busy(btn, call('changePassword', { old: val('pw0'), nw: val('pw1') }), 'Lösenordet är bytt').then(function () { $('pw0').value = ''; $('pw1').value = ''; });
 }
 function logout(btn) {
-  busy(btn, call('logout')).finally(function () { store(null); S.st = null; viewLogin(); });
+  busy(btn, call('logout')).finally(function () { store(null); BOOT.k = ''; S.st = null; viewLogin(); });
 }
 function addUser(btn) {
   busy(btn, call('addUser', { name: val('nu_n'), password: val('nu_p'), admin: $('nu_a').checked }), 'Användaren är tillagd')

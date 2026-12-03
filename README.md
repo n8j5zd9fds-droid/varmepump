@@ -77,7 +77,11 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
 ## Säkerhet
 
 - Egna konton med lösenord. Lösenorden lagras som PBKDF2-SHA256 med salt, aldrig i klartext.
-- Inloggningen ger en sessionstoken som gäller i 30 dagar. Utloggning och lösenordsbyte avslutar sessioner.
+- Inloggningen ger en sessionstoken som gäller i 90 dagar och förlängs varje dag appen används.
+  Utloggning och lösenordsbyte avslutar sessioner.
+- **Förbli inloggad:** Safari raderar lagringen i appens ram när Safari stängs. Efter inloggningen kan du
+  därför spara inloggningen i appens adress (`…/exec?k=…`) och lägga den på hemskärmen. Dela inte den
+  adressen – ge andra den vanliga adressen. *Logga ut* gör den ogiltig.
 - Skydd mot gissning: 5 fel för ett namn ger 15 minuters spärr, och 30 fel totalt spärrar all inloggning i en timme.
 - Första kontot kräver installationskoden från körningsloggen, så ingen annan med länken kan ta över appen.
 - Sensibo-, Tibber- och GitHub-nycklar ligger i *Skriptegenskaper* och skickas aldrig till webbläsaren.
