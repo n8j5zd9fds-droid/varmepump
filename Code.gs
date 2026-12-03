@@ -782,9 +782,9 @@ function status_(user) {
   try { pc = ensurePrices_(false); } catch (e) { out.priceErr = cleanErr_(e); pc = getJson_('prices', null); }
   if (pc) {
     out.len = pc.len;
-    const from = now - 2 * 3600 * 1000;
+    const todayKey = dayKey_(now);
     const plan = plan_(cfg, pc);
-    out.plan = plan.filter(function (x) { return x[0] + pc.len > from; });
+    out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
     out.now = planNow_(plan, pc.len, now);
   }
   const d = out.configured ? desired_(cfg, pc, now) : null;
