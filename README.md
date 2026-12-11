@@ -1,36 +1,62 @@
 # Värmepumpen
 
 Mobil webbapp som styr en luftvärmepump via **Sensibo**, med elprisstyrning via **Tibber**.
-Körs gratis i Google Apps Script. All kod ligger i `Code.gs`.
+Körs gratis i Google Apps Script, i ditt eget Google-konto.
 
-## Installation (från telefonen)
+## Så är koden uppdelad
 
-Använd Chrome på telefonen och välj **⋮ → Datorversion** på script.google.com, annars går redigeraren inte att använda.
+| Fil | Vad |
+|---|---|
+| [`Code.gs`](Code.gs) | **Laddaren.** Klistras in i `Kod.gs` en gång och ändras inte vid uppdateringar. |
+| [`appsscript.json`](appsscript.json) | Manifestet med behörigheterna. Klistras in en gång. |
+| [`app/app.js`](app/app.js) | Själva appen. Klistras **inte** in – laddaren hämtar den. |
+| [`app/app.json`](app/app.json) | Version, storlek och SHA-256 för `app.js`. Laddaren kontrollerar mot den. |
+| [`reserv/Code-1.7.5.gs`](reserv/Code-1.7.5.gs) | Gamla enfilsversionen 1.7.5, om laddaren mot förmodan inte fungerar. |
 
-1. **Skapa projektet:** gå till <https://script.google.com> → *Nytt projekt*. Döp det till t.ex. *Värmepumpen*.
-2. **Klistra in koden:** öppna `Code.gs` här i repot → *Raw* → markera allt → kopiera. Ersätt allt i `Code.gs` i redigeraren och spara.
-3. **Manifestet (bara första gången):** *Projektinställningar* (kugghjulet) → kryssa i
-   *Visa manifestfilen "appsscript.json" i redigeraren*. Öppna `appsscript.json` i redigeraren
-   och ersätt innehållet med [`appsscript.json`](appsscript.json) från repot. Spara.
-   (Det ger appen behörighet att skicka mejl, hämta data och skapa triggers.)
-4. **Kör setup:** välj funktionen `setup` i listan överst → *Kör* → godkänn behörigheterna
-   (*Avancerat → Gå till Värmepumpen (osäker)* – det är ditt eget skript).
-   Körningsloggen visar din **installationskod**. Skriv upp den.
-5. **Implementera:** *Implementera → Ny implementering* → typ *Webbapp* →
-   *Kör som: Jag*, *Vem har åtkomst: Alla* → *Implementera*. Kopiera webbappens adress (slutar på `/exec`).
-   Vid manuell uppdatering senare: *Implementera → Hantera implementeringar* → pennan → *Ny version* → *Implementera*
-   (inte *Ny implementering* – då byter appen adress).
-6. **Öppna adressen** i telefonen och lägg den gärna på hemskärmen.
-   Skapa ditt konto med installationskoden. Guiden tar dig sedan igenom:
-   Sensibo-nyckel → välj pump → Tibber-token → välj hem → temperaturer → Starta.
-7. **Uppdateringar:** appen kollar varje natt om det finns en ny version på GitHub
-   (repot är förifyllt under *Inställningar → Uppdatering*). Finns det en visas en ruta på startsidan.
-   Tryck *Visa hur du uppdaterar* – appen visar en kort guide och knappen **Kopiera koden**:
-   klistra in i `Kod.gs`, spara och välj *Implementera → Hantera implementeringar → pennan → Ny version*.
-   Har behörigheterna ändrats visar guiden också knappen *Kopiera manifestet* och ber dig köra `setup`.
+**Uppdatera:** en administratör trycker *Inställningar → Uppdatering → Sök efter uppdatering → Uppdatera till …*.
+Laddaren hämtar `app.json` och `app.js` från `raw.githubusercontent.com`, kontrollerar storlek, hashsumma,
+versionsrad, slutmarkering och att koden går att starta, och sparar den komprimerad (gzip + base64, bitar om
+8 000 tecken) i Script Properties. Den nya versionen kopplas in först när den har lästs tillbaka och kontrollerats.
+Blir något fel körs den gamla versionen vidare. Appen körs alltid från den sparade kopian, aldrig direkt från GitHub.
 
-   > Automatisk uppdatering via Apps Script API kräver behörighet till skriptets Google Cloud-projekt,
-   > vilket vanliga Gmail-konton inte har för standardprojektet. Därför är den manuella vägen förvald.
+**Återställ förra versionen** byter tillbaka till den förra sparade versionen (och tillbaka igen om du vill).
+Startar appen inte alls visas en reservsida med samma knappar. Är du inte inloggad där: kör `setup` i
+redigeraren – går den sparade appen inte att starta byts den automatiskt mot förra versionen.
+
+Inget annat i Script Properties rörs: nycklar, användare, inställningar och historik ligger kvar.
+Två appversioner tar cirka 90 kB, så allt ryms med god marginal under Googles gräns på 500 kB.
+Uppdateringen avbryts om det skulle bli över 400 kB.
+
+## Installera en egen kopia (iPhone, ca 10 minuter)
+
+Allt hamnar i *ditt* Google-konto. Inga nycklar eller data följer med från någon annan.
+
+1. **Datorläge:** öppna <https://script.google.com> i Safari, tryck **aA** i adressfältet → **Begär datorwebbplats**.
+2. **Nytt projekt:** tryck *Nytt projekt*, tryck på *Namnlöst projekt* och döp det till **Värmepumpen**.
+3. **Laddaren:** öppna [`Code.gs`](https://raw.githubusercontent.com/n8j5zd9fds-droid/varmepump/main/Code.gs)
+   i en ny flik, håll fingret på texten → *Markera alla* → *Kopiera*. I redigeraren: tryck i `Kod.gs`,
+   markera allt, klistra in och spara (disketten).
+4. **Manifestet:** kugghjulet *Projektinställningar* → kryssa i *Visa manifestfilen "appsscript.json" i
+   redigeraren*. Öppna `appsscript.json`, markera allt och klistra in innehållet i
+   [`appsscript.json`](https://raw.githubusercontent.com/n8j5zd9fds-droid/varmepump/main/appsscript.json). Spara.
+5. **Kör setup:** öppna `Kod.gs`, välj **setup** i rullistan och tryck **▷ Kör**. Godkänn:
+   *Granska behörigheter* → ditt konto → *Avancerat* → *Gå till Värmepumpen (osäkert)* → *Tillåt*.
+   Setup hämtar appen från GitHub och skapar triggers. Körningsloggen visar din **installationskod** – skriv upp den.
+6. **Implementera:** *Implementera → Ny implementering* → kugghjulet → **Webbapp**.
+   *Kör som:* **Jag**, *Vem har åtkomst:* **Alla** → *Implementera*. Kopiera adressen som slutar på `/exec`.
+7. **Öppna adressen** i Safari. (Säger sidan att appen inte är installerad: tryck *Hämta appen*.)
+   Skapa ditt konto med installationskoden och följ guiden: Sensibo-nyckel → pump → Tibber-token → hem →
+   temperaturer → Starta. Tryck *Fortsätt* för att förbli inloggad och lägg appen på hemskärmen
+   (*Dela → Lägg till på hemskärmen*).
+
+Senare uppdateringar görs bara med knappen i appen – du behöver aldrig klistra in kod igen.
+Uppdateringarna hämtas från repot under *Inställningar → Uppdatering* (förvalt `n8j5zd9fds-droid/varmepump`).
+
+### Byta från den gamla enfilsversionen (1.x)
+
+Klistra in `Code.gs` (laddaren) i `Kod.gs` i stället för den gamla koden, kör **setup** och välj
+*Implementera → Hantera implementeringar* → pennan → *Version: Ny version* → *Implementera*.
+`appsscript.json` behöver inte ändras. Adressen, kontona och inställningarna är desamma.
 
 ## Hur elprisstyrningen fungerar
 
@@ -85,7 +111,10 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
 - Skydd mot gissning: 5 fel för ett namn ger 15 minuters spärr, och 30 fel totalt spärrar all inloggning i en timme.
 - Första kontot kräver installationskoden från körningsloggen, så ingen annan med länken kan ta över appen.
 - Sensibo-, Tibber- och GitHub-nycklar ligger i *Skriptegenskaper* och skickas aldrig till webbläsaren.
-- Bara administratörer kan ändra nycklar, användare och uppdatera.
+- Bara administratörer kan ändra nycklar, användare och uppdatera. Laddaren kontrollerar själv
+  administratörens session, så *Uppdatera* och *Återställ* fungerar även om en appversion är trasig.
+- Koden hämtas från GitHub-repot under *Inställningar → Uppdatering*. Den som kan ändra i det repot
+  bestämmer vilken kod som körs när du trycker på Uppdatera – använd bara ett repo du litar på.
 
 **Glömt lösenordet?** I redigeraren: *Projektinställningar → Skriptegenskaper* → ta bort egenskapen `users`.
 Kör sedan `setup` igen för att få en ny installationskod. Övriga inställningar finns kvar.
@@ -93,5 +122,7 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 ## Kvoter och data
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo vardera, plus normalt ett anrop till Tibber
-per dygn: cirka 300 av 20 000 tillåtna UrlFetch per dygn. Triggertiden blir runt 5–10 minuter av 90.
+per dygn: cirka 300 av 20 000 tillåtna UrlFetch per dygn. Varje körning packar upp den sparade appen
+(en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
+(bara den lilla versionsfilen) och när du trycker på Uppdatera.
 Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.
