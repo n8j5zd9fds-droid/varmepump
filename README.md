@@ -1,6 +1,7 @@
 # Värmepumpen
 
-Mobil webbapp som styr en luftvärmepump via **Sensibo**, med elprisstyrning via **Tibber**.
+Mobil webbapp som styr en eller flera luftvärmepumpar via **Sensibo**, med elprisstyrning efter
+spotpriset från [elprisetjustnu.se](https://www.elprisetjustnu.se) (ingen nyckel eller avtal behövs).
 Körs gratis i Google Apps Script, i ditt eget Google-konto.
 
 ## Så är koden uppdelad
@@ -11,7 +12,6 @@ Körs gratis i Google Apps Script, i ditt eget Google-konto.
 | [`appsscript.json`](appsscript.json) | Manifestet med behörigheterna. Klistras in en gång. |
 | [`app/app.js`](app/app.js) | Själva appen. Klistras **inte** in – laddaren hämtar den. |
 | [`app/app.json`](app/app.json) | Version, storlek och SHA-256 för `app.js`. Laddaren kontrollerar mot den. |
-| [`reserv/Code-1.7.5.gs`](reserv/Code-1.7.5.gs) | Gamla enfilsversionen 1.7.5, om laddaren mot förmodan inte fungerar. |
 
 **Uppdatera:** en administratör trycker *Inställningar → Uppdatering → Sök efter uppdatering → Uppdatera till …*.
 Laddaren hämtar `app.json` och `app.js` från `raw.githubusercontent.com`, kontrollerar storlek, hashsumma,
@@ -45,7 +45,7 @@ Allt hamnar i *ditt* Google-konto. Inga nycklar eller data följer med från nå
 6. **Implementera:** *Implementera → Ny implementering* → kugghjulet → **Webbapp**.
    *Kör som:* **Jag**, *Vem har åtkomst:* **Alla** → *Implementera*. Kopiera adressen som slutar på `/exec`.
 7. **Öppna adressen** i Safari. (Säger sidan att appen inte är installerad: tryck *Hämta appen*.)
-   Skapa ditt konto med installationskoden och följ guiden: Sensibo-nyckel → pump → Tibber-token → hem →
+   Skapa ditt konto med installationskoden och följ guiden: Sensibo-nyckel → pump → elområde och
    temperaturer → Starta. Tryck *Fortsätt* för att förbli inloggad och lägg appen på hemskärmen
    (*Dela → Lägg till på hemskärmen*).
 
@@ -58,19 +58,33 @@ Klistra in `Code.gs` (laddaren) i `Kod.gs` i stället för den gamla koden, kör
 *Implementera → Hantera implementeringar* → pennan → *Version: Ny version* → *Implementera*.
 `appsscript.json` behöver inte ändras. Adressen, kontona och inställningarna är desamma.
 
+## Flera hus
+
+Appen kan styra flera hus (till exempel *Hemma* och *Stugan*), med varsin pump på **samma Sensibo-konto**.
+Väljaren högst upp byter hus. Varje hus har egen pump, egna inställningar, eget läge, egen
+*Jag fryser*, egen historik och egna varningar. Lägg till, byt namn, välj pump och ta bort under
+*Inställningar → Hus och pumpar*. Där väljer administratören också **vem som ser huset**: alla användare,
+eller bara de som kryssas i (administratörer ser alltid alla hus).
+
+Uppdaterar du från 2.0.x blir din pump och alla inställningar huset **Hemma**, med elområde SE3 –
+kontrollera elområdet under Inställningar. Tibber-token och Tibber-hem raderas vid uppdateringen.
+
 ## Hur elprisstyrningen fungerar
+
+Per hus väljer du **elområde** (SE1–SE4), om priset ska visas **inkl. moms** och ditt **påslag** i öre/kWh
+(läggs på spotpriset före moms). Visat pris = (spotpris + påslag) × 1,25 med moms.
 
 Varje dygn markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
 och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigräns).
-Övrig tid gäller grundtemperaturen. Automatiken läser av rumstemperaturen och pumpen var 5:e minut
-och skickar bara kommandon till pumpen när något behöver ändras.
+Övrig tid gäller grundtemperaturen. Med kvartspriser räknas det per kvart (N timmar = 4·N kvartar).
+Automatiken läser av rumstemperaturen och pumpen var 5:e minut och skickar bara kommandon när något behöver ändras.
 
-Elpriset hämtas **en gång per dygn**, kl. 18:00 (morgondagens priser publiceras runt kl. 13, så det
-finns god marginal). Då har appen priser för resten av dagen och hela morgondagen. Lyckas det inte görs
-ett nytt försök en gång i timmen – aldrig oftare. Saknas morgondagens priser fortfarande kl. 22 får du
-ett mejl (och ett till när de kommit). Finns inget pris när dygnet börjar går pumpen i läget Elpris på
-**reservtemperaturen** (standard 20°, ändras under Inställningar) tills priserna kommer. När du öppnar appen visas senaste
-avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
+Elpriset hämtas från elprisetjustnu.se (kvartspriser när de finns, annars timpriser) **en gång per dygn
+och elområde**, från kl. 18:00 (morgondagens priser publiceras runt kl. 13). Lyckas det inte görs ett nytt
+försök en gång i timmen – aldrig oftare. Under tiden används **senast hämtade priser**, och appen visar en
+varning. Saknas morgondagens priser fortfarande kl. 22 får du ett mejl. Finns inget pris alls för
+just nu går pumpen i läget Elpris på **grundtemperaturen** tills priserna kommer. När du öppnar appen
+visas senaste avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
 
 Lägen: **Elpris** (automatik), **Manuell** (du styr pumpen själv), **Borta** (fast låg temperatur), **Av**.
 Knapparna − och + på startsidan ändrar grundtemperaturen i läget Elpris, borta-temperaturen i läget
@@ -81,18 +95,21 @@ Borta och pumpen direkt i läget Manuell. Ändringen skickas automatiskt en seku
 (standard 2 h), oavsett elpris. Tryck igen för att förlänga, eller *Avbryt*. När tiden är slut tar
 automatiken över igen; i manuellt läge återställs pumpen till hur den var innan.
 
-Ändrar någon pumpen manuellt (i appen, med fjärrkontrollen eller i Sensibo-appen) pausas automatiken
-i det antal timmar du valt (standard 3 h), så att den inte kör över er.
+Ändrar någon pumpen med fjärrkontrollen eller i Sensibo-appen pausas automatiken i det antal timmar
+du valt (standard 3 h), så att den inte kör över er. Kryssrutan *Pausa när någon ändrar med
+fjärrkontrollen* kan stängas av per hus – till exempel i en stuga som hyrs ut: då ställer automatiken
+tillbaka pumpen vid nästa körning.
 
 ## Historik och varningar
 
 Fliken **Historik** visar innetemperatur, inställd temperatur och elpris för senaste dygnet eller 3 dygn
 (en mätpunkt var 15:e minut).
 
-Under *Inställningar → Varningar via mejl* anger du upp till 3 mejladresser. Du får mejl när
-- Sensibo inte svarar eller enheten är offline (efter 30 min),
+Under *Inställningar → Varningar via mejl* anger du upp till 3 mejladresser (gäller alla hus). Mejlen
+börjar med husets namn. Du får mejl när
+- Sensibo inte svarar eller enheten är offline (efter 30 min, kan stängas av per hus),
 - morgondagens elpris fortfarande saknas kl. 22 (i läget Elpris),
-- det varit kallare inne än din gräns i 30 min (standard 15°, 0 = av),
+- det varit kallare inne än husets gräns i 30 min (standard 15°, 0 = av, per hus),
 - automatiken har stannat (kontrolleras varje natt, triggers återskapas automatiskt),
 
 och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail (gratis, max 100 per dygn).
@@ -110,7 +127,7 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
   adressen – ge andra den vanliga adressen. *Logga ut* gör den ogiltig.
 - Skydd mot gissning: 5 fel för ett namn ger 15 minuters spärr, och 30 fel totalt spärrar all inloggning i en timme.
 - Första kontot kräver installationskoden från körningsloggen, så ingen annan med länken kan ta över appen.
-- Sensibo-, Tibber- och GitHub-nycklar ligger i *Skriptegenskaper* och skickas aldrig till webbläsaren.
+- Sensibo- och GitHub-nycklar ligger i *Skriptegenskaper* och skickas aldrig till webbläsaren.
 - Bara administratörer kan ändra nycklar, användare och uppdatera. Laddaren kontrollerar själv
   administratörens session, så *Uppdatera* och *Återställ* fungerar även om en appversion är trasig.
 - Koden hämtas från GitHub-repot under *Inställningar → Uppdatering*. Den som kan ändra i det repot
@@ -121,8 +138,8 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 
 ## Kvoter och data
 
-288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo vardera, plus normalt ett anrop till Tibber
-per dygn: cirka 300 av 20 000 tillåtna UrlFetch per dygn. Varje körning packar upp den sparade appen
+288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt två anrop till
+elprisetjustnu.se per elområde och dygn: cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.
 Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.

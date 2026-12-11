@@ -1,5 +1,6 @@
 /**
- * Värmepumpen – styr en luftvärmepump via Sensibo med elprisstyrning via Tibber.
+ * Värmepumpen – styr luftvärmepumpar via Sensibo med elprisstyrning (elprisetjustnu.se).
+ * Flera hus kan styras i samma app; varje hus har egen pump, egna inställningar och egen historik.
  * Det här är appens kod. Den klistras INTE in i Apps Script – laddaren (Code.gs) hämtar den
  * från GitHub när en administratör trycker på Uppdatera och kör den från Script Properties.
  * Laddaren skickar in objektet LOADER (version, info, kontroll av ny version).
@@ -9,24 +10,36 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.0.1';
+const APP_VERSION = '2.1.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
-const TIBBER_URL = 'https://api.tibber.com/v1-beta/gql';
+const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
+const AREAS_ = ['SE1', 'SE2', 'SE3', 'SE4'];
 const SESSION_DAYS = 90; // förlängs automatiskt varje dag appen används
 const PBKDF2_ITER = 3000;
-const MAX_LOG = 60;
+const MAX_LOG = 80;
+const MAX_HOUSES_ = 6;
 
+/** Gemensamma inställningar (egenskapen cfg). */
 const DEFAULT_CFG = {
-  podId: '', podName: '', homeId: '', homeName: '',
+  alertEmails: '',         // mottagare av varningar, kommaseparerade
+  githubRepo: 'n8j5zd9fds-droid/varmepump', // ägare/repo som uppdateringar hämtas från
+  githubBranch: 'main'
+};
+
+/** Inställningar per hus (egenskapen h_<id>). Namnet ligger i listan houses. */
+const HOUSE_DEFAULTS_ = {
+  podId: '', podName: '',
+  area: 'SE3',             // elområde SE1–SE4
+  vat: true,               // visa pris inkl. moms
+  markup: 0,               // påslag öre/kWh (läggs på före moms)
   mode: 'manual',          // smart | manual | away | off
   pumpMode: 'heat',        // heat | cool
-  comfort: 21,             // grundtemperatur
+  comfort: 21,             // grundtemperatur (används också när elpris saknas)
   boost: 1,                // höjning vid billigt elpris
   lower: 2,                // sänkning vid dyrt elpris
   minTemp: 17,             // aldrig lägre än detta vid dyrt (värme)
   awayTemp: 16,            // borta-läge
-  fallbackTemp: 20,        // läget Elpris när elpris saknas
   cheapHours: 4,           // antal billigaste timmar per dygn
   expHours: 4,             // antal dyraste timmar per dygn
   lowerOnlyAbove: 0,       // sänk bara om priset är över X öre/kWh
@@ -36,11 +49,11 @@ const DEFAULT_CFG = {
   hotDrop: 2,              // "Jag svettas": så här många grader lägre
   hotHours: 2,             // "Jag svettas": så här länge
   respectExternal: true,   // pausa om någon ändrar med fjärrkontroll/Sensibo-appen
-  alertEmails: '',         // mottagare av varningar, kommaseparerade
-  alertLowTemp: 15,        // varna om det blir kallare än så här inne (0 = av)
-  githubRepo: 'n8j5zd9fds-droid/varmepump', // ägare/repo som uppdateringar hämtas från
-  githubBranch: 'main'
+  alertOffline: true,      // mejla om Sensibo är offline
+  alertLowTemp: 15,        // mejla om det blir kallare än så här inne (0 = av)
+  users: null              // null = alla användare ser huset, annars lista med användar-id
 };
+const HOUSE_KEYS_ = Object.keys(HOUSE_DEFAULTS_);
 
 /* ============================================================
  *  Ingångar
@@ -58,6 +71,7 @@ function doGet(e) {
 
 /** Körs en gång från redigeraren. Skapar triggers och visar installationskoden. */
 function setup() {
+  migrate_();
   ensureTriggers_();
   const users = getJson_('users', {});
   if (Object.keys(users).length === 0) {
@@ -75,26 +89,30 @@ function setup() {
   console.log(url ? 'Appens adress: ' + url : 'Appen är inte implementerad ännu (Implementera → Ny implementering → Webbapp).');
 }
 
-/** Tidsstyrd trigger var 5:e minut. */
+/** Tidsstyrd trigger var 5:e minut. Kör automatiken för varje hus. */
 function tick() {
-  const st = getJson_('state', {});
-  if (st.lastTick && Date.now() - st.lastTick < 60 * 1000) return; // skydd mot spam
   // Efter en uppdatering: skapa om triggers om schemat ändrats.
   if (props_().getProperty('ver') !== APP_VERSION) {
     try { ensureTriggers_(); props_().setProperty('ver', APP_VERSION); } catch (e) {}
   }
   try {
+    migrate_();
     withLock_(function () {
-      runAutomation_('auto');
-      try { monitor_(); } catch (e) { log_('Fel i övervakningen: ' + cleanErr_(e), 'auto'); }
+      houses_().forEach(function (h) {
+        const st = hstate_(h.id);
+        if (st.lastTick && Date.now() - st.lastTick < 60 * 1000) return; // skydd mot spam
+        runAutomation_(h.id, 'auto');
+        try { monitor_(h.id); } catch (e) { log_('Fel i övervakningen: ' + cleanErr_(e), 'auto', h.id); }
+      });
     });
   } catch (e) {
     log_('Fel i automatiken: ' + cleanErr_(e), 'auto');
   }
 }
 
-/** Daglig städning av utgångna sessioner. */
+/** Daglig städning av utgångna sessioner och vakthund. */
 function dailyCleanup() {
+  migrate_();
   const all = props_().getProperties();
   const now = Date.now();
   Object.keys(all).forEach(function (k) {
@@ -105,16 +123,16 @@ function dailyCleanup() {
     } catch (e) { props_().deleteProperty(k); }
   });
   // Vakthund: har automatiken stannat? Återskapa triggers och varna.
-  const cfg = cfg_();
-  const st = getJson_('state', {});
-  if (isConfigured_(cfg) && (!st.lastTick || now - st.lastTick > 2 * 3600 * 1000)) {
+  const ready = houses_().filter(function (h) { return isConfigured_(houseCfg_(h.id)); });
+  const last = Math.max.apply(null, [0].concat(ready.map(function (h) { return hstate_(h.id).lastTick || 0; })));
+  if (ready.length && (!last || now - last > 2 * 3600 * 1000)) {
     ensureTriggers_();
     log_('Automatiken hade stannat – triggers återskapade', 'auto');
     sendAlert_('Automatiken hade stannat', 'Automatiken hade inte körts sedan ' +
-      (st.lastTick ? Utilities.formatDate(new Date(st.lastTick), TZ, 'd/M HH:mm') : 'start') +
+      (last ? Utilities.formatDate(new Date(last), TZ, 'd/M HH:mm') : 'start') +
       '. Triggers har återskapats automatiskt. Kontrollera att appen fungerar.');
   }
-  if (cfg.githubRepo && loader_()) { try { loader_().checkLatest(); } catch (e) { /* försök igen i morgon */ } }
+  if (cfg_().githubRepo && loader_()) { try { loader_().checkLatest(); } catch (e) { /* försök igen i morgon */ } }
 }
 
 /** Enda API:t som webbläsaren anropar. */
@@ -122,6 +140,7 @@ function api(token, action, payload) {
   try {
     payload = (payload && typeof payload === 'object') ? payload : {};
     action = String(action || '');
+    migrate_();
     const pub = PUBLIC_ACTIONS_[action];
     if (pub) return { ok: true, data: pub(payload) };
     const user = auth_(token);
@@ -145,24 +164,25 @@ const PUBLIC_ACTIONS_ = {
 
 const ACTIONS_ = {
   status:        { fn: function (p, u) { return status_(u, p); } },
-  setMode:       { fn: function (p, u) { return setMode_(p, u); } },
-  manual:        { fn: function (p, u) { return manual_(p, u); } },
-  resume:        { fn: function (p, u) { return resume_(u); } },
-  cold:          { fn: function (p, u) { return cold_(p, u); } },
-  runNow:        { fn: function (p, u) { return withLock_(function () { return runAutomation_(u.n); }); } },
+  setMode:       { fn: function (p, u) { return setMode_(houseFor_(p, u), p, u); } },
+  manual:        { fn: function (p, u) { return manual_(houseFor_(p, u), p, u); } },
+  resume:        { fn: function (p, u) { return resume_(houseFor_(p, u), u); } },
+  cold:          { fn: function (p, u) { return cold_(houseFor_(p, u), p, u); } },
+  runNow:        { fn: function (p, u) { const H = houseFor_(p, u); return withLock_(function () { return runAutomation_(H.id, u.n); }); } },
   saveSettings:  { fn: function (p, u) { return saveSettings_(p, u); } },
   changePassword:{ fn: function (p, u) { return changePassword_(p, u); } },
   logout:        { fn: function (p, u) { props_().deleteProperty(u.key); return true; } },
-  log:           { fn: function () { return getJson_('log', []); } },
-  history:       { fn: function () { return getJson_('hist', []); } },
+  log:           { fn: function (p, u) { return logFor_(u); } },
+  history:       { fn: function (p, u) { return getJson_('hh_' + houseFor_(p, u).id, []); } },
 
   setKey:        { admin: true, fn: function (p, u) { return setKey_(p, u); } },
   listPods:      { admin: true, fn: function () { return listPods_(); } },
-  selectPod:     { admin: true, fn: function (p, u) { return selectPod_(p, u); } },
-  listHomes:     { admin: true, fn: function () { return listHomes_(); } },
-  selectHome:    { admin: true, fn: function (p, u) { return selectHome_(p, u); } },
-  skipTibber:    { admin: true, fn: function () { updateCfg_({ homeId: '', homeName: '' }); props_().deleteProperty('TIBBER_TOKEN'); props_().deleteProperty('prices'); return true; } },
-  finishSetup:   { admin: true, fn: function (p, u) { return finishSetup_(u); } },
+  selectPod:     { admin: true, fn: function (p, u) { return selectPod_(houseFor_(p, u), p, u); } },
+  finishSetup:   { admin: true, fn: function (p, u) { return finishSetup_(houseFor_(p, u), u); } },
+  addHouse:      { admin: true, fn: function (p, u) { return addHouse_(p, u); } },
+  renameHouse:   { admin: true, fn: function (p, u) { return renameHouse_(houseFor_(p, u), p, u); } },
+  deleteHouse:   { admin: true, fn: function (p, u) { return deleteHouse_(houseFor_(p, u), u); } },
+  setHouseUsers: { admin: true, fn: function (p, u) { return setHouseUsers_(houseFor_(p, u), p, u); } },
   users:         { admin: true, fn: function () { return listUsers_(); } },
   addUser:       { admin: true, fn: function (p, u) { return addUser_(p, u); } },
   deleteUser:    { admin: true, fn: function (p, u) { return deleteUser_(p, u); } },
@@ -201,16 +221,109 @@ function withLock_(fn) {
   try { return fn(); } finally { l.releaseLock(); }
 }
 
-function log_(msg, who) {
+/* ---------- Hus ---------- */
+
+let CTX_ = null; // huset som bearbetas just nu (namnet sätts framför loggraderna)
+
+function houses_() { return getJson_('houses', []); }
+
+function houseCfg_(id) {
+  const h = houses_().filter(function (x) { return x.id === id; })[0];
+  if (!h) throw new Error('Huset finns inte längre');
+  return Object.assign({}, HOUSE_DEFAULTS_, getJson_('h_' + id, {}), { id: id, name: h.name });
+}
+
+function updateHouse_(id, changes) {
+  const c = Object.assign(getJson_('h_' + id, {}), changes);
+  delete c.id; delete c.name;
+  setJson_('h_' + id, c);
+  return houseCfg_(id);
+}
+
+function hstate_(id) { return getJson_('hs_' + id, {}); }
+function setHState_(id, st) { setJson_('hs_' + id, st); }
+function hcaps_(id) { return getJson_('hc_' + id, {}); }
+
+function canSee_(user, H) { return !!user.a || !H.users || H.users.indexOf(user.id) >= 0; }
+
+function visibleHouses_(user) {
+  return houses_().map(function (h) { return houseCfg_(h.id); }).filter(function (H) { return canSee_(user, H); });
+}
+
+/** Huset som en åtgärd gäller. Utan p.house: första huset användaren ser. */
+function houseFor_(p, user, lenient) {
+  const vis = visibleHouses_(user);
+  if (!vis.length) throw new Error('Du har inte tillgång till något hus. Be en administratör.');
+  const id = String((p && p.house) || '');
+  let H = id ? vis.filter(function (x) { return x.id === id; })[0] : vis[0];
+  if (!H) {
+    if (!lenient) throw new Error('Du har inte tillgång till det huset');
+    H = vis[0];
+  }
+  CTX_ = { id: H.id };
+  return H;
+}
+
+/**
+ * Engångsflytt från en version med ett hus: nuvarande pump och inställningar blir huset
+ * "Hemma" (h1). Tibber-token och Tibber-hem tas bort. Övrigt i cfg lämnas kvar så att
+ * "Återställ förra versionen" fortfarande hittar pumpen.
+ */
+function migrate_() {
+  if (props_().getProperty('houses')) return;
+  withLock_(function () {
+    const p = props_();
+    if (p.getProperty('houses')) return;
+    const old = getJson_('cfg', {});
+    const h = {};
+    HOUSE_KEYS_.forEach(function (k) { if (old[k] !== undefined) h[k] = old[k]; });
+    h.area = 'SE3'; h.vat = true; h.markup = 0; h.users = null; h.alertOffline = true;
+    setJson_('h_h1', h);
+    [['state', 'hs_h1', true], ['hist', 'hh_h1', true], ['caps', 'hc_h1', false]].forEach(function (x) {
+      const v = p.getProperty(x[0]);
+      if (v != null) { p.setProperty(x[1], v); if (x[2]) p.deleteProperty(x[0]); }
+    });
+    p.deleteProperty('TIBBER_TOKEN');
+    p.deleteProperty('prices');
+    if (old.homeId !== undefined || old.homeName !== undefined) {
+      delete old.homeId; delete old.homeName; setJson_('cfg', old);
+    }
+    setJson_('houses', [{ id: 'h1', name: 'Hemma' }]);
+    if (old.podId) log_('Nu med flera hus: din pump heter "Hemma". Tibber är borttaget – välj elområde under Inställningar.', 'auto');
+  });
+}
+
+/* ---------- Logg ---------- */
+
+function log_(msg, who, houseId) {
+  const hid = houseId || (CTX_ && CTX_.id) || '';
+  if (hid) {
+    const hs = houses_();
+    const h = hs.filter(function (x) { return x.id === hid; })[0];
+    if (h && hs.length > 1) msg = h.name + ': ' + msg;
+  }
   const log = getJson_('log', []);
   const now = Date.now();
   const last = log[0];
   if (last && last.m === msg && now - last.t < 12 * 3600 * 1000) {
     last.t = now; last.c = (last.c || 1) + 1;
   } else {
-    log.unshift({ t: now, m: msg, u: who || '' });
+    const e = { t: now, m: msg, u: who || '' };
+    if (hid) e.h = hid;
+    log.unshift(e);
   }
-  setJson_('log', log.slice(0, MAX_LOG));
+  let out = log.slice(0, MAX_LOG), json = JSON.stringify(out);
+  while (json.length > 8500 && out.length > 10) { out = out.slice(0, out.length - 5); json = JSON.stringify(out); }
+  props_().setProperty('log', json);
+}
+
+/** Loggen, utan rader från hus som användaren inte ser. */
+function logFor_(user) {
+  const log = getJson_('log', []);
+  if (user.a) return log;
+  const ok = {};
+  visibleHouses_(user).forEach(function (H) { ok[H.id] = true; });
+  return log.filter(function (e) { return !e.h || ok[e.h]; });
 }
 
 function cleanErr_(e) {
@@ -222,10 +335,11 @@ function cleanErr_(e) {
 function fmtTime_(ms) { return Utilities.formatDate(new Date(ms), TZ, 'HH:mm'); }
 function dayKey_(ms) { return Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd'); }
 
-function num_(v, min, max, def) {
-  const n = Number(v);
-  if (!isFinite(n)) return def;
-  return Math.min(max, Math.max(min, Math.round(n * 2) / 2));
+function num_(v, min, max, def, per) {
+  const n = Number(String(v).replace(',', '.'));
+  if (v === '' || v === null || !isFinite(n)) return def;
+  per = per || 2;
+  return Math.min(max, Math.max(min, Math.round(n * per) / per));
 }
 
 /* ============================================================
@@ -399,6 +513,10 @@ function deleteUser_(p, me) {
     delete users[id];
     setJson_('users', users);
     killSessions_(id);
+    houses_().forEach(function (h) {
+      const H = houseCfg_(h.id);
+      if (H.users && H.users.indexOf(id) >= 0) updateHouse_(h.id, { users: H.users.filter(function (x) { return x !== id; }) });
+    });
     log_('Användare borttagen: ' + n, me.n);
     return listUsers_();
   });
@@ -465,16 +583,20 @@ function listPods_(key) {
   });
 }
 
-function selectPod_(p, me) {
+function selectPod_(H, p, me) {
   const pods = listPods_();
   const pod = pods.filter(function (x) { return x.id === p.id; })[0];
   if (!pod) throw new Error('Hittade inte pumpen');
-  setJson_('caps', pod.caps);
-  const cfg = updateCfg_({ podId: pod.id, podName: pod.name });
-  if (!pod.caps[cfg.pumpMode]) {
+  const other = houses_().filter(function (h) { return h.id !== H.id && houseCfg_(h.id).podId === pod.id; })[0];
+  if (other) throw new Error('Pumpen används redan av ' + other.name);
+  setJson_('hc_' + H.id, pod.caps);
+  const c = { podId: pod.id, podName: pod.name };
+  if (!pod.caps[H.pumpMode]) {
     const m = pod.caps.heat ? 'heat' : Object.keys(pod.caps)[0];
-    if (m) updateCfg_({ pumpMode: m === 'cool' ? 'cool' : 'heat' });
+    if (m) c.pumpMode = m === 'cool' ? 'cool' : 'heat';
   }
+  updateHouse_(H.id, c);
+  const st = hstate_(H.id); st.lastApplied = null; st.lastTick = 0; setHState_(H.id, st);
   log_('Vald pump: ' + pod.name, me.n);
   return { id: pod.id, name: pod.name };
 }
@@ -509,8 +631,8 @@ function getPod_(id, maxAge) {
 
 const AC_KEYS_ = ['on', 'mode', 'targetTemperature', 'temperatureUnit', 'fanLevel', 'swing', 'horizontalSwing', 'light'];
 
-function applyAc_(podId, cur, target) {
-  const caps = getJson_('caps', {});
+function applyAc_(podId, cur, target, caps) {
+  caps = caps || {};
   const ac = {};
   AC_KEYS_.forEach(function (k) { if (cur[k] !== undefined && cur[k] !== null) ac[k] = cur[k]; });
   Object.keys(target).forEach(function (k) { if (target[k] !== undefined && AC_KEYS_.indexOf(k) >= 0) ac[k] = target[k]; });
@@ -545,135 +667,118 @@ function sameState_(a, b) {
 }
 
 /* ============================================================
- *  Tibber
+ *  Elpris (elprisetjustnu.se, spotpris per elområde)
  * ============================================================ */
-
-function tibber_(query, variables, token) {
-  token = token || props_().getProperty('TIBBER_TOKEN');
-  if (!token) throw new Error('Tibber-token saknas');
-  let r;
-  try {
-    r = UrlFetchApp.fetch(TIBBER_URL, {
-      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-      headers: { Authorization: 'Bearer ' + token },
-      payload: JSON.stringify({ query: query, variables: variables || {} })
-    });
-  } catch (e) { throw new Error('Kunde inte nå Tibber: ' + cleanErr_(e)); }
-  const code = r.getResponseCode();
-  let j = null;
-  try { j = JSON.parse(r.getContentText()); } catch (e) {}
-  if (code === 401 || code === 403) throw new Error('Tibber nekade token – kontrollera den');
-  if (code >= 300 || !j) throw new Error('Tibber svarade ' + code);
-  if (j.errors && j.errors.length) throw new Error('Tibber: ' + j.errors[0].message);
-  return j.data;
-}
-
-function listHomes_(token) {
-  const d = tibber_('{ viewer { homes { id appNickname address { address1 city } } } }', null, token);
-  return ((d.viewer && d.viewer.homes) || []).map(function (h) {
-    const a = h.address || {};
-    return { id: h.id, name: h.appNickname || [a.address1, a.city].filter(String).join(', ') || h.id };
-  });
-}
-
-function selectHome_(p, me) {
-  const home = listHomes_().filter(function (h) { return h.id === p.id; })[0];
-  if (!home) throw new Error('Hittade inte hemmet');
-  updateCfg_({ homeId: home.id, homeName: home.name });
-  props_().deleteProperty('prices');
-  ensurePrices_(true);
-  log_('Valt Tibber-hem: ' + home.name, me.n);
-  return home;
-}
-
-/** Hämtar och cachar elpriser. Hämtar bara när det behövs (få anrop per dygn). */
-function ensurePrices_(force) {
-  const cfg = cfg_();
-  if (!cfg.homeId || !hasProp_('TIBBER_TOKEN')) return null;
-  const now = Date.now();
-  let pc = getJson_('prices', null);
-  const covers = function (pc, t) {
-    return pc && pc.list.some(function (x) { return x[0] <= t && t < x[0] + pc.len; });
-  };
-  // Hämtar bara när det behövs: en gång per dygn från kl. 18 (då finns morgondagens priser
-  // med god marginal). Saknas de: nytt försök en gång i timmen, aldrig oftare.
-  const fresh = !!pc && pc.homeId === cfg.homeId;
-  let need = force || !fresh;
-  if (!need && now - pc.fetched >= 60 * 60 * 1000) {
-    if (!covers(pc, now)) need = true;
-    else if (Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_FETCH_FROM_ && !hasTomorrow_(pc, now)) need = true;
-  }
-  if (!need) return pc;
-  const cache = CacheService.getScriptCache();
-  if (!force && cache.get('price_fail')) {
-    if (pc && covers(pc, now)) return pc;
-    throw new Error('Tibber svarade inte – nytt försök om en stund');
-  }
-  try { return fetchPrices_(cfg, now); }
-  catch (e) {
-    cache.put('price_fail', '1', 60 * 60);
-    if (pc && covers(pc, now)) return pc;
-    throw e;
-  }
-}
 
 const PRICE_FETCH_FROM_ = '18:00';   // första försöket att hämta morgondagens priser
 const PRICE_ALERT_FROM_ = '22:00';   // mejla om morgondagens priser fortfarande saknas
+const PRICE_TOMORROW_FROM_ = '13:00'; // morgondagens priser publiceras runt kl. 13
 
 function hasTomorrow_(pc, now) {
   const k = dayKey_(now + 864e5);
   return !!pc && pc.list.some(function (x) { return dayKey_(x[0]) === k; });
 }
 
-function fetchPrices_(cfg, now) {
-  const q = 'query($id: ID!) { viewer { home(id: $id) { currentSubscription { priceInfo { ' +
-    'today { total startsAt level } tomorrow { total startsAt level } } } } } }';
-  const d = tibber_(q, { id: cfg.homeId });
-  const sub = d.viewer && d.viewer.home && d.viewer.home.currentSubscription;
-  if (!sub || !sub.priceInfo) throw new Error('Inget aktivt Tibber-avtal hittades för hemmet');
-  const raw = (sub.priceInfo.today || []).concat(sub.priceInfo.tomorrow || []);
-  const list = raw.map(function (x) {
-    return [new Date(x.startsAt).getTime(), Math.round(Number(x.total) * 10000) / 100, x.level || ''];
-  }).filter(function (x) { return isFinite(x[0]) && isFinite(x[1]); })
-    .sort(function (a, b) { return a[0] - b[0]; });
+function coversNow_(pc, t) {
+  return !!pc && pc.list.some(function (x) { return x[0] <= t && t < x[0] + pc.len; });
+}
+
+/** Ett dygns priser: [[start-ms, öre/kWh exkl. moms], ...] eller null om dygnet inte är publicerat. */
+function fetchPriceDay_(area, ms) {
+  const url = PRICE_URL + Utilities.formatDate(new Date(ms), TZ, 'yyyy/MM-dd') + '_' + area + '.json';
+  let r;
+  try { r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } }); }
+  catch (e) { throw new Error('Kunde inte nå elprisetjustnu.se: ' + cleanErr_(e)); }
+  const code = r.getResponseCode();
+  if (code === 404) return null;
+  if (code >= 300) throw new Error('elprisetjustnu.se svarade ' + code);
+  let j = null;
+  try { j = JSON.parse(r.getContentText()); } catch (e) {}
+  if (!Array.isArray(j)) throw new Error('elprisetjustnu.se gav ett ogiltigt svar');
+  return j.map(function (x) {
+    return [new Date(x.time_start).getTime(), Math.round(Number(x.SEK_per_kWh) * 10000) / 100];
+  }).filter(function (x) { return isFinite(x[0]) && isFinite(x[1]); });
+}
+
+/** Hämtar idag (och i morgon efter kl. 13). Kvartspriser om de finns, annars timpriser. */
+function fetchPrices_(area, now) {
+  const today = fetchPriceDay_(area, now);
+  if (!today || !today.length) throw new Error('elprisetjustnu.se har inga priser för idag i ' + area);
+  let tomorrow = null;
+  if (Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_TOMORROW_FROM_) tomorrow = fetchPriceDay_(area, now + 864e5);
+  const seen = {};
+  const list = today.concat(tomorrow || []).filter(function (x) {
+    if (seen[x[0]]) return false; seen[x[0]] = true; return true;
+  }).sort(function (a, b) { return a[0] - b[0]; });
   let len = 3600 * 1000;
-  for (let i = 1; i < list.length; i++) len = Math.min(len, list[i][0] - list[i - 1][0]);
-  if (!(len > 0)) len = 3600 * 1000;
-  const pc = { fetched: now, homeId: cfg.homeId, len: len, list: list };
-  setJson_('prices', pc);
+  for (let i = 1; i < list.length; i++) if (list[i][0] - list[i - 1][0] > 0) len = Math.min(len, list[i][0] - list[i - 1][0]);
+  const pc = { fetched: now, area: area, len: len, list: list };
+  setJson_('pr_' + area, pc);
   return pc;
 }
 
 /**
+ * Elpriser för ett elområde. Hämtar bara när det behövs: en gång per dygn från kl. 18
+ * (då finns morgondagens priser med god marginal). Misslyckas det görs ett nytt försök
+ * en gång i timmen; under tiden används senast hämtade priser. Returnerar { pc, err }.
+ */
+function prices_(area, force) {
+  const now = Date.now();
+  let pc = getJson_('pr_' + area, null);
+  let need = force || !pc;
+  if (!need && now - pc.fetched >= 60 * 60 * 1000) {
+    if (!coversNow_(pc, now)) need = true;
+    else if (Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_FETCH_FROM_ && !hasTomorrow_(pc, now)) need = true;
+  }
+  if (!need) return { pc: pc, err: '' };
+  const cache = CacheService.getScriptCache();
+  const failed = cache.get('pf_' + area);
+  if (failed && !force) return { pc: pc, err: failed };
+  try { return { pc: fetchPrices_(area, now), err: '' }; }
+  catch (e) {
+    const m = cleanErr_(e);
+    cache.put('pf_' + area, m, 60 * 60);
+    return { pc: pc, err: m };
+  }
+}
+
+/** Priset som visas för huset: (spotpris + påslag) × moms. */
+function shownPrice_(H, ore) {
+  const v = (Number(ore) + (Number(H.markup) || 0)) * (H.vat ? 1.25 : 1);
+  return Math.round(v * 100) / 100;
+}
+
+/**
  * Plan: för varje dygn markeras de billigaste "cheapHours" timmarna som billiga
- * och de dyraste "expHours" timmarna som dyra. Returnerar [start, öre, klass, måltemp].
+ * och de dyraste "expHours" timmarna som dyra. Returnerar [start, öre (som visas), klass, måltemp].
  * klass: c = billigt, n = normalt, e = dyrt
  */
-function plan_(cfg, pc) {
+function plan_(H, pc) {
   if (!pc || !pc.list.length) return [];
   const len = pc.len;
   const perHour = 3600 * 1000 / len;
+  const list = pc.list.map(function (x) { return [x[0], shownPrice_(H, x[1])]; });
   const days = {};
-  pc.list.forEach(function (x, i) { const k = dayKey_(x[0]); (days[k] = days[k] || []).push(i); });
-  const cls = pc.list.map(function () { return 'n'; });
+  list.forEach(function (x, i) { const k = dayKey_(x[0]); (days[k] = days[k] || []).push(i); });
+  const cls = list.map(function () { return 'n'; });
   Object.keys(days).forEach(function (k) {
-    const idx = days[k].slice().sort(function (a, b) { return pc.list[a][1] - pc.list[b][1]; });
-    const nC = Math.min(idx.length, Math.round(cfg.cheapHours * perHour));
-    const nE = Math.min(idx.length - nC, Math.round(cfg.expHours * perHour));
+    const idx = days[k].slice().sort(function (a, b) { return list[a][1] - list[b][1]; });
+    const nC = Math.min(idx.length, Math.round(H.cheapHours * perHour));
+    const nE = Math.min(idx.length - nC, Math.round(H.expHours * perHour));
     for (let i = 0; i < nC; i++) cls[idx[i]] = 'c';
     for (let i = 0; i < nE; i++) {
       const j = idx[idx.length - 1 - i];
-      if (pc.list[j][1] >= cfg.lowerOnlyAbove) cls[j] = 'e';
+      if (list[j][1] >= H.lowerOnlyAbove) cls[j] = 'e';
     }
   });
-  return pc.list.map(function (x, i) { return [x[0], x[1], cls[i], targetFor_(cfg, cls[i])]; });
+  return list.map(function (x, i) { return [x[0], x[1], cls[i], targetFor_(H, cls[i])]; });
 }
 
-function targetFor_(cfg, c) {
-  const heat = cfg.pumpMode !== 'cool';
-  if (c === 'c') return heat ? cfg.comfort + cfg.boost : cfg.comfort - cfg.boost;
-  if (c === 'e') return heat ? Math.max(cfg.minTemp, cfg.comfort - cfg.lower) : cfg.comfort + cfg.lower;
-  return cfg.comfort;
+function targetFor_(H, c) {
+  const heat = H.pumpMode !== 'cool';
+  if (c === 'c') return heat ? H.comfort + H.boost : H.comfort - H.boost;
+  if (c === 'e') return heat ? Math.max(H.minTemp, H.comfort - H.lower) : H.comfort + H.lower;
+  return H.comfort;
 }
 
 function planNow_(plan, len, now) {
@@ -682,27 +787,26 @@ function planNow_(plan, len, now) {
 }
 
 /* ============================================================
- *  Automatik
+ *  Automatik (per hus)
  * ============================================================ */
 
-function isConfigured_(cfg) { return !!(cfg.podId && hasProp_('SENSIBO_KEY')); }
+function isConfigured_(H) { return !!(H.podId && hasProp_('SENSIBO_KEY')); }
 
 const CLS_TXT_ = { c: 'Billigt elpris', n: 'Normalt elpris', e: 'Dyrt elpris' };
 
 /** Vad pumpen borde göra just nu, eller null i manuellt läge. */
-function desired_(cfg, pc, now) {
-  const caps = getJson_('caps', {});
-  if (cfg.mode === 'off') return { ac: { on: false }, why: 'Läge Av' };
-  if (cfg.mode === 'away') {
-    return { ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, cfg.awayTemp) }, why: 'Borta-läge' };
+function desired_(H, pc, now) {
+  const caps = hcaps_(H.id);
+  if (H.mode === 'off') return { ac: { on: false }, why: 'Läge Av' };
+  if (H.mode === 'away') {
+    return { ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, H.awayTemp) }, why: 'Borta-läge' };
   }
-  if (cfg.mode === 'smart') {
-    const plan = plan_(cfg, pc);
-    const cur = pc ? planNow_(plan, pc.len, now) : null;
-    const t = cur ? cur[3] : cfg.fallbackTemp;
+  if (H.mode === 'smart') {
+    const cur = pc ? planNow_(plan_(H, pc), pc.len, now) : null;
+    const t = cur ? cur[3] : H.comfort;
     return {
-      ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, t) },
-      why: cur ? CLS_TXT_[cur[2]] : 'Elpris saknas – reservtemperatur'
+      ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, t) },
+      why: cur ? CLS_TXT_[cur[2]] : 'Elpris saknas – grundtemperatur'
     };
   }
   return null;
@@ -714,27 +818,36 @@ function describeAc_(ac) {
   return m + (ac.targetTemperature !== undefined ? ' ' + ac.targetTemperature + '°' : '');
 }
 
-/** Körs av triggern och efter ändringar. Anropas inom lås. Returnerar statustext. */
-function runAutomation_(who) {
-  const cfg = cfg_();
-  const st = getJson_('state', {});
+function lastOf_(sent) {
+  return sent.on ? { on: true, mode: sent.mode, targetTemperature: sent.targetTemperature } : { on: false };
+}
+
+/** Körs av triggern och efter ändringar, för ett hus. Anropas inom lås. Returnerar statustext. */
+function runAutomation_(id, who) {
+  const H = houseCfg_(id);
+  CTX_ = { id: id };
+  const st = hstate_(id);
   const now = Date.now();
   st.lastTick = now;
   let msg = '';
   try {
-    if (!isConfigured_(cfg)) { msg = 'Inte färdigkonfigurerad'; return msg; }
+    if (!isConfigured_(H)) { msg = 'Ingen pump vald'; return msg; }
     let pc = null;
-    try { pc = ensurePrices_(false); }
-    catch (e) { log_('Kunde inte hämta elpris: ' + cleanErr_(e), 'auto'); pc = getJson_('prices', null); }
+    if (H.mode === 'smart' || (st.coldUntil && now < st.coldUntil)) {
+      const pr = prices_(H.area, false);
+      pc = pr.pc;
+      if (pr.err) log_('Kunde inte hämta elpris: ' + pr.err, 'auto');
+    }
+    const caps = hcaps_(id);
 
     const cold = !!(st.coldUntil && now < st.coldUntil);
     if (st.coldUntil && !cold) {
       st.coldUntil = 0;
       const prev = st.coldPrev; st.coldPrev = null; st.lastApplied = null;
-      if (cfg.mode === 'manual' && prev) {
-        const p0 = getPod_(cfg.podId, true);
-        const sent = applyAc_(cfg.podId, p0.acState || {}, prev);
-        st.lastApplied = sent.on ? { on: true, mode: sent.mode, targetTemperature: sent.targetTemperature } : { on: false };
+      if (H.mode === 'manual' && prev) {
+        const p0 = getPod_(H.podId, true);
+        const sent = applyAc_(H.podId, p0.acState || {}, prev, caps);
+        st.lastApplied = lastOf_(sent);
         msg = '"' + QUICK_TXT_[st.coldDir || 'cold'] + '" är slut – tillbaka till ' + describeAc_(sent);
         log_(msg, who);
         return msg;
@@ -742,19 +855,19 @@ function runAutomation_(who) {
       log_('"' + QUICK_TXT_[st.coldDir || 'cold'] + '" är slut – automatiken tar över igen', who);
     }
 
-    if (!cold && cfg.mode === 'manual') { msg = 'Manuellt läge – automatiken väntar'; return msg; }
+    if (!cold && H.mode === 'manual') { msg = 'Manuellt läge – automatiken väntar'; return msg; }
     if (!cold && st.overrideUntil && now < st.overrideUntil) { msg = 'Pausad till ' + fmtTime_(st.overrideUntil); return msg; }
     if (st.overrideUntil && now >= st.overrideUntil) {
       st.overrideUntil = 0; st.lastApplied = null;
       log_('Pausen är slut – automatiken tar över igen', 'auto');
     }
 
-    const d = cold ? coldDesired_(cfg, pc, st, now) : desired_(cfg, pc, now);
-    const pod = getPod_(cfg.podId, true);
+    const d = cold ? coldDesired_(H, pc, st, now) : desired_(H, pc, now);
+    const pod = getPod_(H.podId, true);
     const cur = pod.acState || {};
 
-    if (cfg.respectExternal && cfg.overrideHours > 0 && st.lastApplied && !sameState_(cur, st.lastApplied)) {
-      st.overrideUntil = now + cfg.overrideHours * 3600 * 1000;
+    if (H.respectExternal && H.overrideHours > 0 && st.lastApplied && !sameState_(cur, st.lastApplied)) {
+      st.overrideUntil = now + H.overrideHours * 3600 * 1000;
       st.lastApplied = null;
       if (cold) { st.coldUntil = 0; st.coldPrev = null; }
       msg = 'Ändring utanför appen (' + describeAc_(cur) + ') – pausar till ' + fmtTime_(st.overrideUntil);
@@ -766,9 +879,8 @@ function runAutomation_(who) {
       st.lastApplied = d.ac;
       msg = d.why + ' → ' + describeAc_(d.ac) + ' (redan inställt)';
     } else {
-      const sent = applyAc_(cfg.podId, cur, d.ac);
-      st.lastApplied = { on: !!sent.on, mode: sent.mode, targetTemperature: sent.targetTemperature };
-      if (!d.ac.on) st.lastApplied = { on: false };
+      const sent = applyAc_(H.podId, cur, d.ac, caps);
+      st.lastApplied = d.ac.on ? lastOf_(sent) : { on: false };
       msg = d.why + ' → ' + describeAc_(d.ac);
       log_(msg, who);
     }
@@ -779,7 +891,7 @@ function runAutomation_(who) {
     return msg;
   } finally {
     st.lastTickMsg = msg;
-    setJson_('state', st);
+    setHState_(id, st);
   }
 }
 
@@ -789,84 +901,80 @@ const QUICK_TXT_ = { cold: 'Jag fryser', hot: 'Jag svettas' };
  * "Jag fryser" höjer och "Jag svettas" sänker temperaturen tillfälligt, oavsett elpris.
  * Utgår från grundtemperaturen, eller från elprisplanen om den redan ligger åt rätt håll.
  */
-function coldDesired_(cfg, pc, st, now) {
-  const caps = getJson_('caps', {});
+function coldDesired_(H, pc, st, now) {
+  const caps = hcaps_(H.id);
   const hot = st.coldDir === 'hot';
-  const base = desired_(cfg, pc, now);
-  const bt = cfg.mode === 'smart' && base && base.ac.targetTemperature !== undefined ? base.ac.targetTemperature : cfg.comfort;
-  const t = hot ? Math.min(cfg.comfort, bt) - cfg.hotDrop : Math.max(cfg.comfort, bt) + cfg.coldBoost;
+  const base = desired_(H, pc, now);
+  const bt = H.mode === 'smart' && base && base.ac.targetTemperature !== undefined ? base.ac.targetTemperature : H.comfort;
+  const t = hot ? Math.min(H.comfort, bt) - H.hotDrop : Math.max(H.comfort, bt) + H.coldBoost;
   return {
-    ac: { on: true, mode: cfg.pumpMode, targetTemperature: clampTemp_(caps, cfg.pumpMode, t) },
+    ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, t) },
     why: QUICK_TXT_[hot ? 'hot' : 'cold'] + ' (till ' + fmtTime_(st.coldUntil) + ')'
   };
 }
 
-function cold_(p, user) {
+function cold_(H, p, user) {
   return withLock_(function () {
-    const cfg = cfg_();
-    if (!isConfigured_(cfg)) throw new Error('Ingen pump vald');
-    const st = getJson_('state', {});
+    if (!isConfigured_(H)) throw new Error('Ingen pump vald för ' + H.name);
+    const st = hstate_(H.id);
     const now = Date.now();
     const dir = p.dir === 'hot' ? 'hot' : 'cold';
     const active = st.coldUntil > now;
     if (p.on) {
-      const heat = cfg.pumpMode !== 'cool';
+      const heat = H.pumpMode !== 'cool';
       if (dir === 'hot' && heat && !active) {
-        const ac0 = getPod_(cfg.podId, true).acState || {};
-        if (cfg.mode === 'off' || (cfg.mode === 'manual' && !ac0.on)) throw new Error('Pumpen är redan avstängd – den värmer inte.');
+        const ac0 = getPod_(H.podId, true).acState || {};
+        if (H.mode === 'off' || (H.mode === 'manual' && !ac0.on)) throw new Error('Pumpen är redan avstängd – den värmer inte.');
       }
-      if (cfg.mode === 'manual' && !active) {
-        const ac = getPod_(cfg.podId, true).acState || {};
+      if (H.mode === 'manual' && !active) {
+        const ac = getPod_(H.podId, true).acState || {};
         st.coldPrev = ac.on ? { on: true, mode: ac.mode, targetTemperature: ac.targetTemperature, fanLevel: ac.fanLevel } : { on: false };
       }
-      const hours = dir === 'hot' ? cfg.hotHours : cfg.coldHours;
+      const hours = dir === 'hot' ? H.hotHours : H.coldHours;
       // Samma knapp igen förlänger; byte av riktning startar om tiden.
       const from = active && st.coldDir === dir ? st.coldUntil : now;
       st.coldUntil = Math.min(from + hours * 3600 * 1000, now + 12 * 3600 * 1000);
       st.coldDir = dir;
       st.overrideUntil = 0;
-      log_(QUICK_TXT_[dir] + '! ' + (dir === 'hot' ? '−' + cfg.hotDrop : '+' + cfg.coldBoost) + '° till ' + fmtTime_(st.coldUntil), user.n);
+      log_(QUICK_TXT_[dir] + '! ' + (dir === 'hot' ? '−' + H.hotDrop : '+' + H.coldBoost) + '° till ' + fmtTime_(st.coldUntil), user.n);
     } else {
       if (!active) return 'Inte aktivt';
       st.coldUntil = 1; // räknas som slut vid nästa körning
       log_('"' + QUICK_TXT_[st.coldDir || 'cold'] + '" avbrutet', user.n);
     }
     st.lastApplied = null;
-    setJson_('state', st);
-    return runAutomation_(user.n);
+    setHState_(H.id, st);
+    return runAutomation_(H.id, user.n);
   });
 }
 
-function setMode_(p, user) {
+function setMode_(H, p, user) {
   const mode = String(p.mode || '');
   if (['smart', 'manual', 'away', 'off'].indexOf(mode) < 0) throw new Error('Okänt läge');
   return withLock_(function () {
-    const cfg = cfg_();
-    if (mode === 'smart' && !(cfg.homeId && hasProp_('TIBBER_TOKEN'))) throw new Error('Elprisstyrning kräver Tibber. Lägg till under Inställningar.');
-    updateCfg_({ mode: mode });
-    const st = getJson_('state', {});
+    updateHouse_(H.id, { mode: mode });
+    const st = hstate_(H.id);
     st.overrideUntil = 0; st.lastApplied = null; st.lastTick = 0; st.coldUntil = 0; st.coldPrev = null;
-    setJson_('state', st);
+    setHState_(H.id, st);
     log_('Läge: ' + { smart: 'Elpris', manual: 'Manuell', away: 'Borta', off: 'Av' }[mode], user.n);
-    return runAutomation_(user.n);
+    return runAutomation_(H.id, user.n);
   });
 }
 
-function resume_(user) {
+function resume_(H, user) {
   return withLock_(function () {
-    const st = getJson_('state', {});
+    const st = hstate_(H.id);
     st.overrideUntil = 0; st.lastApplied = null;
-    setJson_('state', st);
+    setHState_(H.id, st);
     log_('Automatiken återupptagen', user.n);
-    return runAutomation_(user.n);
+    return runAutomation_(H.id, user.n);
   });
 }
 
-function manual_(p, user) {
+function manual_(H, p, user) {
   return withLock_(function () {
-    const cfg = cfg_();
-    if (!isConfigured_(cfg)) throw new Error('Ingen pump vald');
-    const caps = getJson_('caps', {});
+    if (!isConfigured_(H)) throw new Error('Ingen pump vald för ' + H.name);
+    const caps = hcaps_(H.id);
     const target = { on: !!p.on };
     if (p.mode !== undefined) {
       if (!caps[p.mode]) throw new Error('Pumpen stöder inte det läget');
@@ -878,63 +986,65 @@ function manual_(p, user) {
       if (caps[m] && caps[m].f.indexOf(p.fan) < 0) throw new Error('Ogiltig fläktnivå');
       target.fanLevel = p.fan;
     }
-    const pod = getPod_(cfg.podId, true);
-    const sent = applyAc_(cfg.podId, pod.acState || {}, target);
-    const st = getJson_('state', {});
+    const pod = getPod_(H.podId, true);
+    const sent = applyAc_(H.podId, pod.acState || {}, target, caps);
+    const st = hstate_(H.id);
     st.coldUntil = 0; st.coldPrev = null;
     let extra = '';
-    if (cfg.mode !== 'manual' && cfg.overrideHours > 0) {
-      st.overrideUntil = Date.now() + cfg.overrideHours * 3600 * 1000;
+    if (H.mode !== 'manual' && H.overrideHours > 0) {
+      st.overrideUntil = Date.now() + H.overrideHours * 3600 * 1000;
       extra = ' – automatiken pausad till ' + fmtTime_(st.overrideUntil);
     }
-    st.lastApplied = sent.on ? { on: true, mode: sent.mode, targetTemperature: sent.targetTemperature } : { on: false };
-    setJson_('state', st);
+    st.lastApplied = lastOf_(sent);
+    setHState_(H.id, st);
     log_('Manuellt: ' + describeAc_(sent) + extra, user.n);
     return true;
   });
 }
 
 /* ============================================================
- *  Övervakning: historik och mejlvarningar
+ *  Övervakning: historik och mejlvarningar (per hus)
  * ============================================================ */
 
 /** Körs efter varje automatikkörning: sparar historik och skickar varningar. */
-function monitor_() {
-  const cfg = cfg_();
-  if (!isConfigured_(cfg)) return;
+function monitor_(id) {
+  const H = houseCfg_(id);
+  CTX_ = { id: id };
+  if (!isConfigured_(H)) return;
   const now = Date.now();
   let pod = null, podErr = '';
-  try { pod = getPod_(cfg.podId, 60 * 1000); } catch (e) { podErr = cleanErr_(e); }
-  const pc = getJson_('prices', null);
-  const cur = pc ? planNow_(pc.list.map(function (x) { return [x[0], x[1]]; }), pc.len, now) : null;
-  const st = getJson_('state', {});
+  try { pod = getPod_(H.podId, 60 * 1000); } catch (e) { podErr = cleanErr_(e); }
+  const pc = getJson_('pr_' + H.area, null);
+  const cur = pc ? planNow_(plan_(H, pc), pc.len, now) : null;
+  const st = hstate_(id);
 
-  if (pod) addHistory_(now, pod, cur ? cur[1] : null);
+  if (pod) addHistory_(id, now, pod, cur ? cur[1] : null);
 
   const al = st.alerts || {};
-  const tibberOn = !!(cfg.homeId && hasProp_('TIBBER_TOKEN'));
-  checkAlert_(al, 'sensibo', !!podErr || !!(pod && !pod.alive), 30,
-    'Sensibo svarar inte',
-    podErr ? 'Appen får inte kontakt med Sensibo: ' + podErr : 'Sensibo-enheten är offline. Kontrollera ström och wifi.');
+  checkAlert_(al, 'sensibo', H.alertOffline && (!!podErr || !!(pod && !pod.alive)), 30,
+    H.name + ': Sensibo svarar inte',
+    podErr ? 'Appen får inte kontakt med Sensibo för ' + H.name + ': ' + podErr
+           : 'Sensibo-enheten i ' + H.name + ' är offline. Kontrollera ström och wifi.');
   const late = Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_ALERT_FROM_ && !hasTomorrow_(pc, now);
-  checkAlert_(al, 'price', tibberOn && cfg.mode === 'smart' && (!cur || late), 0,
-    'Elpris saknas',
-    (cur ? 'Morgondagens elpris har inte gått att hämta från Tibber (försökt varje timme sedan kl. ' + PRICE_FETCH_FROM_.slice(0, 2) + ').'
-         : 'Det finns inget elpris för just nu.') +
-    ' Appen fortsätter försöka en gång i timmen. Så länge priser saknas går pumpen på reservtemperaturen ' +
-    cfg.fallbackTemp + '° i läget Elpris. Kontrollera gärna Tibber-token under Inställningar.');
+  checkAlert_(al, 'price', H.mode === 'smart' && (!cur || late), 0,
+    H.name + ': Elpris saknas',
+    (cur ? 'Morgondagens elpris för ' + H.area + ' har inte gått att hämta från elprisetjustnu.se (försökt varje timme sedan kl. ' + PRICE_FETCH_FROM_.slice(0, 2) + ').'
+         : 'Det finns inget elpris för just nu i ' + H.area + '.') +
+    ' Appen fortsätter försöka en gång i timmen. Så länge priser saknas går pumpen på grundtemperaturen ' +
+    H.comfort + '° i läget Elpris.');
   const t = pod && pod.temp;
-  checkAlert_(al, 'lowtemp', cfg.alertLowTemp > 0 && t != null && t < cfg.alertLowTemp, 30,
-    'Kallt inne (' + (t != null ? String(Math.round(t * 10) / 10).replace('.', ',') : '?') + '°)',
-    'Innetemperaturen har legat under ' + cfg.alertLowTemp + '° i minst en halvtimme. Pumpen står på: ' +
+  checkAlert_(al, 'lowtemp', H.alertLowTemp > 0 && t != null && t < H.alertLowTemp, 30,
+    H.name + ': Kallt inne (' + (t != null ? String(Math.round(t * 10) / 10).replace('.', ',') : '?') + '°)',
+    'Innetemperaturen i ' + H.name + ' har legat under ' + H.alertLowTemp + '° i minst en halvtimme. Pumpen står på: ' +
     (pod ? describeAc_(pod.acState) : 'okänt') + '.');
   st.alerts = al;
-  setJson_('state', st);
+  setHState_(id, st);
 }
 
 /** Historik: [minut, inne*10, inställt*10 (0 = av), öre]. Max 3 dygn, ryms i en egenskap (9 kB). */
-function addHistory_(now, pod, ore) {
-  const h = getJson_('hist', []);
+function addHistory_(id, now, pod, ore) {
+  const key = 'hh_' + id;
+  const h = getJson_(key, []);
   const m = Math.round(now / 60000);
   if (h.length && m - h[h.length - 1][0] < 14) return; // en punkt per kvart räcker
   const ac = pod.acState || {};
@@ -948,7 +1058,7 @@ function addHistory_(now, pod, ore) {
   while (h.length && h[0][0] < from) h.shift();
   let json = JSON.stringify(h);
   while (json.length > 8500 && h.length) { h.splice(0, 10); json = JSON.stringify(h); }
-  props_().setProperty('hist', json);
+  props_().setProperty(key, json);
 }
 
 function checkAlert_(al, key, active, graceMin, subject, body) {
@@ -1002,86 +1112,111 @@ function testMail_() {
 
 function status_(user, p) {
   p = p || {};
-  const cfg = cfg_();
-  const st = getJson_('state', {});
+  const g = cfg_();
   const now = Date.now();
+  const vis = visibleHouses_(user);
   const out = {
     version: APP_VERSION,
     me: { n: user.n, a: user.a },
-    configured: isConfigured_(cfg),
-    keys: { sensibo: hasProp_('SENSIBO_KEY'), tibber: hasProp_('TIBBER_TOKEN'), github: hasProp_('GITHUB_TOKEN') },
-    cfg: cfg,
-    caps: getJson_('caps', {}),
-    state: { overrideUntil: st.overrideUntil || 0, coldUntil: st.coldUntil > now ? st.coldUntil : 0, coldDir: st.coldDir || 'cold', lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' },
-    pod: null, podErr: '', plan: [], len: 3600000, priceErr: '', now: null, desired: null
+    keys: { sensibo: hasProp_('SENSIBO_KEY'), github: hasProp_('GITHUB_TOKEN') },
+    houses: vis.map(function (H) { return { id: H.id, name: H.name }; }),
+    needsSetup: !hasProp_('SENSIBO_KEY') || !houses_().some(function (h) { return isConfigured_(houseCfg_(h.id)); }),
+    house: '', configured: false, cfg: Object.assign({}, g), caps: {},
+    state: {}, pod: null, podErr: '', plan: [], len: 3600000, priceErr: '', now: null, desired: null
   };
-  if (out.configured) {
-    try { out.pod = getPod_(cfg.podId, p.fresh ? true : undefined); } catch (e) { out.podErr = cleanErr_(e); }
-  }
-  let pc = null;
-  try { pc = ensurePrices_(false); } catch (e) { out.priceErr = cleanErr_(e); pc = getJson_('prices', null); }
-  if (pc) {
-    out.len = pc.len;
-    out.priceFetched = pc.fetched;
-    const todayKey = dayKey_(now);
-    const plan = plan_(cfg, pc);
-    out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
-    out.now = planNow_(plan, pc.len, now);
-  }
-  const d = !out.configured ? null : (st.coldUntil > now ? coldDesired_(cfg, pc, st, now) : desired_(cfg, pc, now));
-  if (d) out.desired = { text: describeAc_(d.ac), why: d.why };
   if (user.a) {
     out.triggers = triggerInfo_();
     const latest = getJson_('latest', null);
     if (latest && cmpVer_(latest.v, APP_VERSION) > 0) out.newVersion = latest.v;
     out.loader = loader_() ? loader_().info() : null;
+    out.allHouses = houses_().map(function (h) {
+      const H = houseCfg_(h.id);
+      return { id: H.id, name: H.name, podName: H.podId ? H.podName : '', users: H.users };
+    });
   }
+  if (!vis.length) { out.noAccess = true; return out; }
+  const H = houseFor_(p, user, true);
+  const st = hstate_(H.id);
+  out.house = H.id;
+  out.configured = isConfigured_(H);
+  out.cfg = Object.assign({}, H, g);
+  if (!user.a) delete out.cfg.users;
+  out.caps = hcaps_(H.id);
+  out.state = { overrideUntil: st.overrideUntil || 0, coldUntil: st.coldUntil > now ? st.coldUntil : 0, coldDir: st.coldDir || 'cold', lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' };
+  if (out.configured) {
+    try { out.pod = getPod_(H.podId, p.fresh ? true : undefined); } catch (e) { out.podErr = cleanErr_(e); }
+  }
+  const pr = prices_(H.area, false);
+  const pc = pr.pc;
+  if (pc) {
+    out.len = pc.len;
+    out.priceFetched = pc.fetched;
+    const todayKey = dayKey_(now);
+    const plan = plan_(H, pc);
+    out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
+    out.now = planNow_(plan, pc.len, now);
+  }
+  if (pr.err || !out.now) {
+    out.priceErr = (out.now ? 'Elpriset kunde inte hämtas från elprisetjustnu.se – appen använder senast hämtade priser.'
+                            : 'Elpris saknas just nu – i läget Elpris går pumpen på grundtemperaturen ' + String(H.comfort).replace('.', ',') + '°.') +
+      (pr.err ? ' (' + pr.err + ')' : '');
+  }
+  const d = !out.configured ? null : (st.coldUntil > now ? coldDesired_(H, pc, st, now) : desired_(H, pc, now));
+  if (d) out.desired = { text: describeAc_(d.ac), why: d.why };
   return out;
 }
 
+const HOUSE_NUM_ = {
+  comfort: [10, 30], boost: [0, 5], lower: [0, 10], minTemp: [8, 30], awayTemp: [8, 30],
+  cheapHours: [0, 12], expHours: [0, 12], lowerOnlyAbove: [0, 2000], coldBoost: [0.5, 5], coldHours: [0.5, 8],
+  hotDrop: [0.5, 5], hotHours: [0.5, 8], overrideHours: [0, 24], markup: [0, 300]
+};
+
 function saveSettings_(p, user) {
   return withLock_(function () {
-    const c = {};
-    if (p.comfort !== undefined) c.comfort = num_(p.comfort, 10, 30, DEFAULT_CFG.comfort);
-    if (p.fallbackTemp !== undefined) c.fallbackTemp = num_(p.fallbackTemp, 10, 30, DEFAULT_CFG.fallbackTemp);
-    if (p.boost !== undefined) c.boost = num_(p.boost, 0, 5, DEFAULT_CFG.boost);
-    if (p.lower !== undefined) c.lower = num_(p.lower, 0, 10, DEFAULT_CFG.lower);
-    if (p.minTemp !== undefined) c.minTemp = num_(p.minTemp, 8, 30, DEFAULT_CFG.minTemp);
-    if (p.awayTemp !== undefined) c.awayTemp = num_(p.awayTemp, 8, 30, DEFAULT_CFG.awayTemp);
-    if (p.cheapHours !== undefined) c.cheapHours = num_(p.cheapHours, 0, 12, DEFAULT_CFG.cheapHours);
-    if (p.expHours !== undefined) c.expHours = num_(p.expHours, 0, 12, DEFAULT_CFG.expHours);
-    if (p.lowerOnlyAbove !== undefined) c.lowerOnlyAbove = num_(p.lowerOnlyAbove, 0, 2000, 0);
-    if (p.coldBoost !== undefined) c.coldBoost = num_(p.coldBoost, 0.5, 5, DEFAULT_CFG.coldBoost);
-    if (p.coldHours !== undefined) c.coldHours = num_(p.coldHours, 0.5, 8, DEFAULT_CFG.coldHours);
-    if (p.hotDrop !== undefined) c.hotDrop = num_(p.hotDrop, 0.5, 5, DEFAULT_CFG.hotDrop);
-    if (p.hotHours !== undefined) c.hotHours = num_(p.hotHours, 0.5, 8, DEFAULT_CFG.hotHours);
-    if (p.overrideHours !== undefined) c.overrideHours = num_(p.overrideHours, 0, 24, DEFAULT_CFG.overrideHours);
-    if (p.respectExternal !== undefined) c.respectExternal = !!p.respectExternal;
+    // Gemensamt (administratör): mejlmottagare och uppdateringsrepo.
+    const g = {};
     if (user.a && p.alertEmails !== undefined) {
       const list = String(p.alertEmails).split(/[,;\s]+/).map(function (x) { return x.trim(); }).filter(String);
       if (list.length > 3) throw new Error('Högst 3 mejladresser');
       list.forEach(function (x) { if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x)) throw new Error('Ogiltig mejladress: ' + x); });
-      c.alertEmails = list.join(', ');
-    }
-    if (user.a && p.alertLowTemp !== undefined) c.alertLowTemp = num_(p.alertLowTemp, 0, 25, DEFAULT_CFG.alertLowTemp);
-    if (p.pumpMode !== undefined) {
-      if (['heat', 'cool'].indexOf(p.pumpMode) < 0) throw new Error('Ogiltigt pumpläge');
-      c.pumpMode = p.pumpMode;
+      g.alertEmails = list.join(', ');
     }
     if (user.a && p.githubRepo !== undefined) {
       const repo = String(p.githubRepo).trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '').replace(/\/+$/, '');
       if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Repo ska skrivas som ägare/repo');
-      c.githubRepo = repo || DEFAULT_CFG.githubRepo;
+      g.githubRepo = repo || DEFAULT_CFG.githubRepo;
     }
     if (user.a && p.githubBranch !== undefined) {
       const b = String(p.githubBranch).trim() || 'main';
       if (!/^[\w.\/-]+$/.test(b)) throw new Error('Ogiltigt grennamn');
-      c.githubBranch = b;
+      g.githubBranch = b;
     }
-    updateCfg_(c);
+    if (Object.keys(g).length) updateCfg_(g);
+
+    // Per hus.
+    const c = {};
+    Object.keys(HOUSE_NUM_).forEach(function (k) {
+      if (p[k] !== undefined) c[k] = num_(p[k], HOUSE_NUM_[k][0], HOUSE_NUM_[k][1], HOUSE_DEFAULTS_[k], k === 'markup' ? 100 : 2);
+    });
+    if (p.respectExternal !== undefined) c.respectExternal = !!p.respectExternal;
+    if (p.vat !== undefined) c.vat = !!p.vat;
+    if (p.area !== undefined) {
+      if (AREAS_.indexOf(String(p.area)) < 0) throw new Error('Välj elområde SE1–SE4');
+      c.area = String(p.area);
+    }
+    if (p.pumpMode !== undefined) {
+      if (['heat', 'cool'].indexOf(p.pumpMode) < 0) throw new Error('Ogiltigt pumpläge');
+      c.pumpMode = p.pumpMode;
+    }
+    if (user.a && p.alertOffline !== undefined) c.alertOffline = !!p.alertOffline;
+    if (user.a && p.alertLowTemp !== undefined) c.alertLowTemp = num_(p.alertLowTemp, 0, 25, HOUSE_DEFAULTS_.alertLowTemp);
+    if (!Object.keys(c).length) { log_('Inställningar sparade', user.n); return 'Sparat'; }
+    const H = houseFor_(p, user);
+    updateHouse_(H.id, c);
     log_('Inställningar sparade', user.n);
-    const st = getJson_('state', {}); st.lastTick = 0; setJson_('state', st);
-    return runAutomation_(user.n);
+    const st = hstate_(H.id); st.lastTick = 0; setHState_(H.id, st);
+    return runAutomation_(H.id, user.n);
   });
 }
 
@@ -1096,13 +1231,6 @@ function setKey_(p, user) {
     log_('Sensibo-nyckel sparad', user.n);
     return { pods: pods.map(function (x) { return { id: x.id, name: x.name, temp: x.temp }; }) };
   }
-  if (which === 'tibber') {
-    const homes = listHomes_(value);
-    props_().setProperty('TIBBER_TOKEN', value);
-    props_().deleteProperty('prices');
-    log_('Tibber-token sparad', user.n);
-    return { homes: homes };
-  }
   if (which === 'github') {
     props_().setProperty('GITHUB_TOKEN', value);
     return { ok: true };
@@ -1110,12 +1238,72 @@ function setKey_(p, user) {
   throw new Error('Okänd nyckel');
 }
 
-function finishSetup_(user) {
-  const cfg = cfg_();
-  if (!isConfigured_(cfg)) throw new Error('Välj en pump först');
+function finishSetup_(H, user) {
+  if (!isConfigured_(H)) throw new Error('Välj en pump först');
   ensureTriggers_();
-  const mode = (cfg.homeId && hasProp_('TIBBER_TOKEN')) ? 'smart' : 'manual';
-  return setMode_({ mode: mode }, user);
+  return setMode_(H, { mode: 'smart' }, user);
+}
+
+/* ---------- Hantera hus (administratör) ---------- */
+
+function validHouseName_(name, exceptId) {
+  name = String(name || '').trim();
+  if (name.length < 1 || name.length > 24) throw new Error('Namnet ska vara 1–24 tecken');
+  if (houses_().some(function (h) { return h.id !== exceptId && h.name.toLowerCase() === name.toLowerCase(); })) throw new Error('Det finns redan ett hus med det namnet');
+  return name;
+}
+
+function addHouse_(p, me) {
+  return withLock_(function () {
+    const hs = houses_();
+    if (hs.length >= MAX_HOUSES_) throw new Error('Högst ' + MAX_HOUSES_ + ' hus');
+    const name = validHouseName_(p.name);
+    let n = 1;
+    hs.forEach(function (h) { const k = parseInt(String(h.id).slice(1), 10); if (k >= n) n = k + 1; });
+    const id = 'h' + n;
+    const first = hs.length ? houseCfg_(hs[0].id) : HOUSE_DEFAULTS_;
+    setJson_('h_' + id, { area: first.area, vat: first.vat, markup: first.markup });
+    hs.push({ id: id, name: name });
+    setJson_('houses', hs);
+    log_('Nytt hus: ' + name, me.n);
+    return { id: id, name: name };
+  });
+}
+
+function renameHouse_(H, p, me) {
+  return withLock_(function () {
+    const name = validHouseName_(p.name, H.id);
+    const hs = houses_().map(function (h) { return h.id === H.id ? { id: h.id, name: name } : h; });
+    setJson_('houses', hs);
+    log_('Huset "' + H.name + '" heter nu "' + name + '"', me.n, '-');
+    return { id: H.id, name: name };
+  });
+}
+
+function deleteHouse_(H, me) {
+  return withLock_(function () {
+    const hs = houses_();
+    if (hs.length <= 1) throw new Error('Det sista huset kan inte tas bort');
+    ['h_', 'hs_', 'hc_', 'hh_'].forEach(function (k) { props_().deleteProperty(k + H.id); });
+    setJson_('houses', hs.filter(function (h) { return h.id !== H.id; }));
+    CTX_ = null;
+    log_('Huset "' + H.name + '" är borttaget', me.n, '-');
+    return true;
+  });
+}
+
+/** users: null = alla användare ser huset, annars lista med användar-id. Administratörer ser alltid alla hus. */
+function setHouseUsers_(H, p, me) {
+  return withLock_(function () {
+    let list = null;
+    if (Array.isArray(p.users)) {
+      const all = getJson_('users', {});
+      list = p.users.map(String).filter(function (id) { return !!all[id]; });
+    }
+    updateHouse_(H.id, { users: list });
+    log_('Åtkomst ändrad: ' + (list ? (list.length ? list.map(function (id) { return getJson_('users', {})[id].n; }).join(', ') : 'bara administratörer') : 'alla användare'), me.n);
+    return true;
+  });
 }
 
 /* ============================================================
@@ -1194,6 +1382,7 @@ button:disabled{opacity:.5}
 .banner{background:var(--warnbg);color:var(--warn);border-radius:12px;padding:12px;margin:0 0 14px;font-size:15px}
 .banner.upd a{color:inherit;font-weight:600}
 .banner.ok{background:var(--acc2,#e6f4f2);color:inherit}
+.housebar{margin:0 0 14px}.housebar button{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .updguide ol{padding-left:22px;margin:6px 0 12px}.updguide li{margin:6px 0}
 .copysrc{height:70px;margin-top:10px;font:12px ui-monospace,Menlo,monospace}
 .err{color:var(--err);font-size:14px;margin-top:8px}
@@ -1242,7 +1431,8 @@ var BOOT = { k: '', url: '' };
 var T = null;
 try { T = localStorage.getItem('vp_token'); } catch (e) {}
 if (BOOT.k) T = BOOT.k;
-var S = { tab: 'home', st: null, draft: null, guide: null, timer: null };
+var S = { tab: 'home', st: null, draft: null, guide: null, timer: null, house: '' };
+try { S.house = localStorage.getItem('vp_house') || ''; } catch (e) {}
 
 function store(t) { T = t; try { if (t) localStorage.setItem('vp_token', t); else localStorage.removeItem('vp_token'); } catch (e) {} }
 function $(id) { return document.getElementById(id); }
@@ -1259,6 +1449,8 @@ var MODES = { heat: 'Värme', cool: 'Kyla', fan: 'Fläkt', dry: 'Avfukta', auto:
 var FANS = { auto: 'Auto', quiet: 'Tyst', low: 'Låg', medium_low: 'Låg-medel', medium: 'Medel', medium_high: 'Medel-hög', high: 'Hög', strong: 'Max' };
 var CLS = { c: ['Billigt', 'pc'], n: ['Normalt', 'pn'], e: ['Dyrt', 'pe'] };
 
+/* Åtgärder gäller det valda huset om inget annat anges. */
+function withHouse(p) { p = p || {}; if (S.house && p.house === undefined) p.house = S.house; return p; }
 function call(action, payload) {
   return new Promise(function (res, rej) {
     google.script.run
@@ -1269,7 +1461,7 @@ function call(action, payload) {
         rej(new Error(r.error));
       })
       .withFailureHandler(function (e) { rej(new Error((e && e.message) || String(e))); })
-      .api(T, action, payload || {});
+      .api(T, action, withHouse(payload));
   });
 }
 
@@ -1368,8 +1560,9 @@ function refresh(btn) {
   if (btn) busy(btn, p);
   return p.then(function (st) {
     S.st = st;
+    if (st.house && st.house !== S.house) { S.house = st.house; try { localStorage.setItem('vp_house', st.house); } catch (e) {} }
     if (!S.draftDirty) { S.draft = null; S.tdraft = null; }
-    if (st.me.a && !st.configured && !S.guide) S.guide = { step: 1 };
+    if (st.me.a && st.needsSetup && !S.guide) S.guide = { step: 1 };
     draw();
   }).catch(function (e) {
     if (T && !S.st) render('<div class="card"><p class="err">' + esc(e.message) + '</p><button onclick="refresh()">Försök igen</button></div>');
@@ -1385,19 +1578,43 @@ function draw() {
   viewHome();
 }
 
+/* ---------- Husväljare ---------- */
+function houseBar() {
+  var hs = (S.st && S.st.houses) || [];
+  if (hs.length < 2) return '';
+  return '<div class="seg housebar" style="grid-template-columns:repeat(' + hs.length + ',1fr)">' + hs.map(function (x) {
+    return '<button class="' + (x.id === S.st.house ? 'on' : '') + '" onclick="pickHouse(\'' + esc(x.id) + '\')">' + esc(x.name) + '</button>';
+  }).join('') + '</div>';
+}
+function pickHouse(id) {
+  if (id === S.house) return;
+  S.house = id; try { localStorage.setItem('vp_house', id); } catch (e) {}
+  S.draft = null; S.tdraft = null; S.draftDirty = false; S.sendMsg = ''; clearTimeout(S.sendT);
+  HIST.data = null; S.pods = null;
+  refresh();
+}
+function houseName() { var st = S.st; return st && st.cfg && st.cfg.name ? st.cfg.name : ''; }
+
 /* ---------- Hem ---------- */
 function viewHome() {
-  var st = S.st, c = st.cfg, pod = st.pod, h = '';
+  var st = S.st, c = st.cfg, pod = st.pod, h = houseBar();
+  if (st.noAccess) {
+    render('<h1>Värmepumpen</h1><div class="card"><p>Du har inte tillgång till något hus än. Be en administratör.</p></div>', true);
+    return;
+  }
   if (!st.configured) {
-    render('<h1>Värmepumpen</h1><div class="card"><p>Appen är inte klar än. Be administratören slutföra guiden.</p></div>', true);
+    render(h + '<h1>' + esc(c.name || 'Värmepumpen') + '</h1><div class="card"><p>Ingen pump är vald för ' + esc(c.name) + ' än.</p>' +
+      (st.me.a ? '<button class="full" onclick="go(\'settings\')">Välj pump under Inställningar</button>' : '<p class="mut">Be en administratör välja pump.</p>') + '</div>', true);
     return;
   }
   var ac = pod ? pod.acState : {};
-  h += '<div class="row between"><h1>' + esc((pod && pod.room) || c.podName) + '</h1>' +
+  h += '<div class="row between"><div><h1 style="margin-bottom:0">' + esc(st.houses.length > 1 ? c.name : ((pod && pod.room) || c.podName)) + '</h1>' +
+    (st.houses.length > 1 ? '<div class="mut small" style="margin-bottom:12px">' + esc((pod && pod.room) || c.podName) + '</div>' : '<div style="height:12px"></div>') + '</div>' +
     '<button class="ghost" style="flex:0" onclick="refresh(this)">Uppdatera</button></div>';
   if (st.newVersion) h += '<div class="banner upd">Version ' + esc(st.newVersion) + ' finns. ' +
     '<a href="#" onclick="showUpd();return false">Uppdatera</a></div>';
   if (st.podErr) h += '<div class="banner">' + esc(st.podErr) + '</div>';
+  if (st.priceErr && c.mode === 'smart') h += '<div class="banner">' + esc(st.priceErr) + '</div>';
   if (pod && !pod.alive) h += '<div class="banner">Sensibo-enheten verkar vara offline.</div>';
   h += '<div class="card"><div class="row between"><div><div class="big">' + deg(pod && pod.temp) + '°</div>' +
     '<div class="mut">Inne' + (pod && pod.hum != null ? ' · ' + Math.round(pod.hum) + ' %' : '') + (pod && pod.at ? ' · ' + fmtT(pod.at) : '') + '</div></div>' +
@@ -1428,11 +1645,11 @@ function viewHome() {
   if (c.mode === 'manual') h += manualCard();
 
   if (st.now) {
-    h += '<div class="card"><div class="row between"><div><div class="mut">Elpris nu</div><div style="font-size:26px;font-weight:700">' + kr(st.now[1]) + ' kr/kWh</div></div>' +
+    h += '<div class="card"><div class="row between"><div><div class="mut">Elpris nu · ' + esc(c.area) + '</div><div style="font-size:26px;font-weight:700">' + kr(st.now[1]) + ' kr/kWh</div></div>' +
       '<div style="text-align:right"><span class="pill ' + CLS[st.now[2]][1] + '">' + CLS[st.now[2]][0] + '</span></div></div>' +
       chartHtml(st.plan.filter(function (x) { return dayK(x[0]) === dayK(Date.now()); }), st.len) + '</div>';
-  } else if (st.keys.tibber) {
-    h += '<div class="card"><p class="mut">Inget elpris tillgängligt just nu.' + (st.priceErr ? ' ' + esc(st.priceErr) : '') + '</p></div>';
+  } else if (c.mode !== 'smart' && st.priceErr) {
+    h += '<div class="card"><p class="mut">' + esc(st.priceErr) + '</p></div>';
   }
 
   if (st.state.msg) h += '<p class="mut small">Senaste körning ' + (st.state.lastTick ? fmtT(st.state.lastTick) : '') + ': ' + esc(st.state.msg) + '</p>';
@@ -1555,7 +1772,7 @@ function chartHtml(plan, len) {
 /* ---------- Historik ---------- */
 var HIST = { data: null, hours: 24 };
 function viewHistory() {
-  var h = '<h1>Historik</h1><div class="card"><div class="seg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
+  var h = houseBar() + '<h1>Historik' + (S.st.houses.length > 1 ? ' – ' + esc(houseName()) : '') + '</h1><div class="card"><div class="seg histseg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
     '<button class="' + (HIST.hours === 24 ? 'on' : '') + '" onclick="HIST.hours=24;drawHist()">Senaste dygnet</button>' +
     '<button class="' + (HIST.hours === 72 ? 'on' : '') + '" onclick="HIST.hours=72;drawHist()">3 dygn</button></div>' +
     '<div id="hc" style="height:240px"><div class="center" style="padding:90px 0"><span class="spin"></span></div></div>' +
@@ -1567,8 +1784,8 @@ function viewHistory() {
 }
 function drawHist() {
   if (S.tab !== 'history') return;
-  if (!$('hc') || !document.querySelector('.seg')) return viewHistory();
-  var segs = document.querySelectorAll('.card .seg button');
+  if (!$('hc') || !document.querySelector('.histseg')) return viewHistory();
+  var segs = document.querySelectorAll('.histseg button');
   if (segs.length === 2) { segs[0].className = HIST.hours === 24 ? 'on' : ''; segs[1].className = HIST.hours === 72 ? 'on' : ''; }
   var el = $('hc'), d = HIST.data || [], now = Date.now() / 60000, from = now - HIST.hours * 60;
   var pts = d.filter(function (x) { return x[0] >= from; });
@@ -1654,8 +1871,10 @@ function hideCursor() {
 }
 
 function viewPrices() {
-  var st = S.st, h = '<h1>Elpris</h1>';
-  if (!st.keys.tibber) { render(h + '<div class="card"><p>Tibber är inte anslutet. En administratör kan lägga till det under Inställningar.</p></div>', true); return; }
+  var st = S.st, c = st.cfg, h = houseBar() + '<h1>Elpris' + (st.houses.length > 1 ? ' – ' + esc(houseName()) : '') + '</h1>';
+  if (st.noAccess) { render(h + '<div class="card"><p>Du har inte tillgång till något hus än.</p></div>', true); return; }
+  h += '<p class="mut" style="margin-top:-6px">Elområde <b>' + esc(c.area) + '</b> · spotpris från elprisetjustnu.se' +
+    (Number(c.markup) ? ' + påslag ' + esc(String(c.markup).replace('.', ',')) + ' öre' : '') + (c.vat ? ', inkl. moms' : ', exkl. moms') + '</p>';
   if (st.priceErr) h += '<div class="banner">' + esc(st.priceErr) + '</div>';
   var groups = {};
   st.plan.forEach(function (x) { var k = dayK(x[0]); (groups[k] = groups[k] || []).push(x); });
@@ -1684,27 +1903,43 @@ function numField(id, label, v, step) {
   return '<label>' + label + '</label><input id="' + id + '" type="number" inputmode="decimal" step="' + (step || 0.5) + '" value="' + esc(v) + '">';
 }
 
-function viewSettings() {
-  var st = S.st, c = st.cfg, a = st.me.a, h = '<h1>Inställningar</h1>';
-  h += '<div class="card"><h2>Temperaturer</h2>' +
-    '<label>Pumpen används för</label><select id="s_pm"><option value="heat"' + (c.pumpMode === 'heat' ? ' selected' : '') + '>Värme</option><option value="cool"' + (c.pumpMode === 'cool' ? ' selected' : '') + '>Kyla</option></select>' +
-    numField('s_comfort', 'Grundtemperatur (°C)', c.comfort) +
-    numField('s_fb', 'Reservtemperatur om elpris saknas (°C)', c.fallbackTemp) +
-    numField('s_boost', 'Höj så här mycket när elen är billig (°C)', c.boost) +
-    numField('s_lower', 'Sänk så här mycket när elen är dyr (°C)', c.lower) +
-    numField('s_min', 'Aldrig lägre än (°C, värme)', c.minTemp) +
-    numField('s_away', 'Borta-temperatur (°C)', c.awayTemp) +
-    numField('s_ch', 'Antal billiga timmar per dygn', c.cheapHours, 1) +
-    numField('s_eh', 'Antal dyra timmar per dygn', c.expHours, 1) +
-    numField('s_loa', 'Sänk bara om priset är över (öre/kWh, 0 = alltid)', c.lowerOnlyAbove, 1) +
-    numField('s_cb', '"Jag fryser": höj så här mycket (°C)', c.coldBoost) +
-    numField('s_chr', '"Jag fryser": så här länge (timmar)', c.coldHours) +
-    numField('s_hd', '"Jag svettas": sänk så här mycket (°C)', c.hotDrop) +
-    numField('s_hh', '"Jag svettas": så här länge (timmar)', c.hotHours) +
-    numField('s_oh', 'Paus efter manuell ändring (timmar, 0 = ingen)', c.overrideHours, 1) +
-    '<div class="chk"><input type="checkbox" id="s_re"' + (c.respectExternal ? ' checked' : '') + '><span>Pausa även när någon ändrar med fjärrkontrollen eller Sensibo-appen</span></div>' +
-    '<button class="full" onclick="saveSettings(this)">Spara</button></div>';
+function areaSel(id, v) {
+  return '<select id="' + id + '">' + ['SE1', 'SE2', 'SE3', 'SE4'].map(function (x) {
+    return '<option value="' + x + '"' + (x === v ? ' selected' : '') + '>' + x + ' – ' + { SE1: 'Luleå', SE2: 'Sundsvall', SE3: 'Stockholm', SE4: 'Malmö' }[x] + '</option>';
+  }).join('') + '</select>';
+}
+function chk(id, on, text) { return '<div class="chk"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '><span>' + text + '</span></div>'; }
 
+function viewSettings() {
+  var st = S.st, c = st.cfg, a = st.me.a, h = houseBar() + '<h1>Inställningar</h1>';
+  if (!st.noAccess) {
+    var nm = esc(c.name);
+    h += '<div class="card"><h2>' + nm + ' – elpris</h2>' +
+      '<label>Elområde</label>' + areaSel('s_area', c.area) +
+      chk('s_vat', c.vat, 'Visa pris inkl. moms') +
+      numField('s_mk', 'Påslag (öre/kWh, före moms)', c.markup, 0.01) +
+      numField('s_ch', 'Antal billiga timmar per dygn', c.cheapHours, 1) +
+      numField('s_eh', 'Antal dyra timmar per dygn', c.expHours, 1) +
+      numField('s_loa', 'Sänk bara om priset är över (öre/kWh, som det visas, 0 = alltid)', c.lowerOnlyAbove, 1) +
+      '<p class="mut small">Priserna hämtas en gång per dygn från elprisetjustnu.se. Svarar sidan inte används senast hämtade priser, annars grundtemperaturen.</p></div>';
+    h += '<div class="card"><h2>' + nm + ' – temperaturer</h2>' +
+      '<label>Pumpen används för</label><select id="s_pm"><option value="heat"' + (c.pumpMode === 'heat' ? ' selected' : '') + '>Värme</option><option value="cool"' + (c.pumpMode === 'cool' ? ' selected' : '') + '>Kyla</option></select>' +
+      numField('s_comfort', 'Grundtemperatur (°C, gäller också när elpris saknas)', c.comfort) +
+      numField('s_boost', 'Höj så här mycket när elen är billig (°C)', c.boost) +
+      numField('s_lower', 'Sänk så här mycket när elen är dyr (°C)', c.lower) +
+      numField('s_min', 'Aldrig lägre än (°C, värme)', c.minTemp) +
+      numField('s_away', 'Borta-temperatur (°C)', c.awayTemp) +
+      numField('s_cb', '"Jag fryser": höj så här mycket (°C)', c.coldBoost) +
+      numField('s_chr', '"Jag fryser": så här länge (timmar)', c.coldHours) +
+      numField('s_hd', '"Jag svettas": sänk så här mycket (°C)', c.hotDrop) +
+      numField('s_hh', '"Jag svettas": så här länge (timmar)', c.hotHours) +
+      chk('s_re', c.respectExternal, 'Pausa när någon ändrar med fjärrkontrollen (eller Sensibo-appen)') +
+      numField('s_oh', 'Pausa så här länge (timmar)', c.overrideHours, 1) +
+      (a ? '<h2 style="margin-top:18px">' + nm + ' – varningar</h2>' +
+        chk('s_aoff', c.alertOffline, 'Mejla om Sensibo är offline (efter 30 min)') +
+        numField('s_alt', 'Mejla om det blir kallare än (°C inne, 0 = av)', c.alertLowTemp) : '') +
+      '<button class="full" onclick="saveSettings(this)">Spara för ' + nm + '</button></div>';
+  }
   h += '<div class="card"><h2>Mitt konto</h2><p class="mut">Inloggad som <b>' + esc(st.me.n) + '</b>' + (a ? ' (administratör)' : '') + '</p>' +
     '<label>Nuvarande lösenord</label><input id="pw0" type="password" autocomplete="current-password">' +
     '<label>Nytt lösenord (minst 8 tecken)</label><input id="pw1" type="password" autocomplete="new-password">' +
@@ -1715,10 +1950,24 @@ function viewSettings() {
     '<button class="danger full" onclick="logout(this)">Logga ut</button></div>';
 
   if (a) {
-    h += '<div class="card"><h2>Anslutningar</h2>' +
-      '<p>Sensibo: ' + (st.keys.sensibo ? '✓ ' + esc(c.podName || 'ingen pump vald') : 'saknas') + '</p>' +
-      '<p>Tibber: ' + (st.keys.tibber ? '✓ ' + esc(c.homeName || 'inget hem valt') : 'inte anslutet') + '</p>' +
-      '<button class="sec full" onclick="S.guide={step:1};draw()">Kör guiden igen (byt nycklar, pump eller hem)</button></div>';
+    h += '<div class="card"><h2>Hus och pumpar</h2><ul class="list">' + (st.allHouses || []).map(function (x) {
+      var cur = x.id === st.house;
+      return '<li><div class="row between"><div style="flex:2"><b>' + esc(x.name) + '</b>' + (cur ? ' <span class="pill pn">valt</span>' : '') +
+        '<div class="mut small">' + (x.podName ? 'Pump: ' + esc(x.podName) : 'Ingen pump vald') + ' · ' +
+        (x.users ? (x.users.length ? x.users.length + ' användare + administratörer' : 'bara administratörer') : 'alla användare') + '</div></div>' +
+        (cur ? '' : '<button class="ghost" style="flex:0" onclick="pickHouse(\'' + esc(x.id) + '\')">Välj</button>') + '</div></li>';
+    }).join('') + '</ul>';
+    if (!st.noAccess) {
+      h += '<h2 style="margin-top:16px">' + esc(c.name) + '</h2>' +
+        '<p class="mut" style="margin:0">Pump: ' + (c.podId ? esc(c.podName) : 'ingen vald') + '</p>' +
+        '<button class="sec full" onclick="loadPods(this)">' + (c.podId ? 'Byt pump' : 'Välj pump') + ' för ' + esc(c.name) + '</button><div id="pods"></div>' +
+        '<label>Namn på huset</label><div class="row"><input id="h_name" value="' + esc(c.name) + '" maxlength="24"><button class="sec" style="flex:0" onclick="renameHouse(this)">Spara</button></div>' +
+        '<label>Vem ser ' + esc(c.name) + '?</label><div id="hacc"><span class="spin"></span></div>' +
+        ((st.allHouses || []).length > 1 ? '<button class="danger full" onclick="deleteHouse(this)">Ta bort ' + esc(c.name) + '</button>' : '');
+    }
+    h += '<h2 style="margin-top:18px">Lägg till hus</h2><div class="row"><input id="nh_name" placeholder="t.ex. Stugan" maxlength="24"><button class="sec" style="flex:0;white-space:nowrap" onclick="addHouse(this)">Lägg till</button></div>' +
+      '<p class="mut small">Alla hus använder samma Sensibo-konto. Sensibo: ' + (st.keys.sensibo ? '✓ ansluten' : 'saknas') + '.</p>' +
+      '<button class="ghost full" onclick="S.guide={step:1};draw()">Byt Sensibo-nyckel</button></div>';
 
     h += '<div class="card"><h2>Användare</h2><div id="users"><span class="spin"></span></div>' +
       '<label>Namn</label><input id="nu_n">' +
@@ -1742,9 +1991,8 @@ function viewSettings() {
       (L && L.prev ? '<button class="sec full" onclick="restoreUpd(this)">Återställ förra versionen (' + esc(L.prev.v) + ')</button>' : '') + '</div>';
 
     h += '<div class="card"><h2>Varningar via mejl</h2>' +
-      '<p class="mut">Du får mejl om Sensibo slutar svara, elpriset saknas länge, det blir för kallt inne eller automatiken stannar. Och ett nytt mejl när det är löst.</p>' +
+      '<p class="mut">Mejlen gäller alla hus. Vad som ska varnas för väljer du per hus ovan (Sensibo offline, kallt inne). Du får också mejl om elpriset saknas länge eller automatiken stannar – och ett nytt mejl när det är löst.</p>' +
       '<label>Mejladresser (högst 3, separera med komma)</label><input id="a_em" type="email" multiple autocapitalize="none" value="' + esc(c.alertEmails) + '">' +
-      numField('a_lt', 'Varna om det blir kallare än (°C inne, 0 = av)', c.alertLowTemp) +
       '<button class="sec full" onclick="saveAlerts(this)">Spara</button>' +
       '<button class="ghost full" onclick="busy(this, call(\'testMail\')).then(function(r){toast(\'Testmejl skickat till \' + r)})">Skicka testmejl</button></div>';
 
@@ -1756,7 +2004,7 @@ function viewSettings() {
   h += '<div class="card"><h2>Logg</h2><div id="log"><span class="spin"></span></div></div>';
   h += '<p class="mut small" style="text-align:center">Värmepumpen v' + esc(st.version) + '</p>';
   render(h, true);
-  if (a) call('users').then(drawUsers).catch(function () {});
+  if (a) call('users').then(function (l) { S.userList = l; drawUsers(l); drawAccess(); }).catch(function () {});
   call('log').then(function (l) {
     $('log').innerHTML = l.length ? '<ul class="list">' + l.map(function (x) {
       return '<li><div class="small mut">' + fmtDT(x.t) + (x.u ? ' · ' + esc(x.u) : '') + (x.c > 1 ? ' · ' + x.c + ' ggr' : '') + '</div>' + esc(x.m) + '</li>';
@@ -1774,11 +2022,42 @@ function drawUsers(list) {
 }
 
 function saveSettings(btn) {
-  busy(btn, call('saveSettings', {
-    pumpMode: val('s_pm'), comfort: val('s_comfort'), fallbackTemp: val('s_fb'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'),
-    awayTemp: val('s_away'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
+  var p = {
+    area: val('s_area'), vat: $('s_vat').checked, markup: val('s_mk'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
+    pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), awayTemp: val('s_away'),
     coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), overrideHours: val('s_oh'), respectExternal: $('s_re').checked
-  }), 'Sparat').then(function () { refresh(); });
+  };
+  if ($('s_aoff')) { p.alertOffline = $('s_aoff').checked; p.alertLowTemp = val('s_alt'); }
+  busy(btn, call('saveSettings', p), 'Sparat för ' + houseName()).then(function () { refresh(); });
+}
+/* Vem ser huset: alla användare, eller bara de som är ikryssade (administratörer ser alltid alla hus). */
+function drawAccess() {
+  var el = $('hacc'); if (!el || !S.userList) return;
+  var cur = (S.st.allHouses || []).filter(function (x) { return x.id === S.st.house; })[0] || {};
+  var all = !cur.users, others = S.userList.filter(function (u) { return !u.a; });
+  var h = chk('acc_all', all, 'Alla användare') + '<div id="acc_list"' + (all ? ' style="opacity:.5"' : '') + '>' +
+    others.map(function (u) { return chk('acc_' + u.id, all || cur.users.indexOf(u.id) >= 0, esc(u.n)); }).join('') + '</div>' +
+    (others.length ? '' : '<p class="mut small">Inga andra användare än administratörer. Lägg till användare nedan.</p>') +
+    '<p class="mut small">Administratörer ser alltid alla hus.</p>' +
+    '<button class="sec full" onclick="saveAccess(this)">Spara vem som ser ' + esc(houseName()) + '</button>';
+  el.innerHTML = h;
+  $('acc_all').onchange = function () { $('acc_list').style.opacity = this.checked ? .5 : 1; };
+}
+function saveAccess(btn) {
+  var users = null;
+  if (!$('acc_all').checked) users = S.userList.filter(function (u) { return !u.a && $('acc_' + u.id) && $('acc_' + u.id).checked; }).map(function (u) { return u.id; });
+  busy(btn, call('setHouseUsers', { users: users }), 'Sparat').then(function () { refresh(); });
+}
+function addHouse(btn) {
+  var n = val('nh_name').trim(); if (!n) return toast('Skriv ett namn');
+  busy(btn, call('addHouse', { name: n }), 'Huset ' + n + ' är tillagt').then(function (r) { S.house = r.id; try { localStorage.setItem('vp_house', r.id); } catch (e) {} HIST.data = null; refresh(); });
+}
+function renameHouse(btn) {
+  busy(btn, call('renameHouse', { name: val('h_name') }), 'Namnet är sparat').then(function () { refresh(); });
+}
+function deleteHouse(btn) {
+  if (!confirm('Ta bort ' + houseName() + '? Inställningar och historik för huset raderas. Pumpen stängs inte av.')) return;
+  busy(btn, call('deleteHouse'), 'Borttaget').then(function () { S.house = ''; try { localStorage.removeItem('vp_house'); } catch (e) {} HIST.data = null; refresh(); });
 }
 function changePw(btn) {
   busy(btn, call('changePassword', { old: val('pw0'), nw: val('pw1') }), 'Lösenordet är bytt').then(function () { $('pw0').value = ''; $('pw1').value = ''; });
@@ -1850,7 +2129,7 @@ function errHtml(msg) {
   return '<p class="err" style="white-space:pre-wrap;overflow-wrap:anywhere">' + t + '</p>';
 }
 function saveAlerts(btn) {
-  busy(btn, call('saveSettings', { alertEmails: val('a_em'), alertLowTemp: val('a_lt') }), 'Sparat').then(function () { refresh(); });
+  busy(btn, call('saveSettings', { alertEmails: val('a_em') }), 'Sparat').then(function () { refresh(); });
 }
 /* ---------- Guide ---------- */
 function viewGuide() {
@@ -1863,19 +2142,16 @@ function viewGuide() {
       (st.keys.sensibo ? '<p>✓ En nyckel är redan sparad. Klistra in en ny bara om du vill byta.</p>' : '') +
       '<label>Sensibo API-nyckel</label><textarea id="k_s" autocapitalize="none" autocomplete="off" spellcheck="false"></textarea>' +
       '<button class="full" onclick="saveSensibo(this)">' + (st.keys.sensibo ? 'Spara ny nyckel' : 'Spara och testa') + '</button>' +
-      (st.keys.sensibo ? '<button class="sec full" onclick="loadPods(this)">Behåll nyckeln och välj pump</button>' : '') +
-      '<div id="pods"></div></div>';
+      (st.keys.sensibo ? '<button class="sec full" onclick="S.guide.step=2;draw()">Behåll nyckeln</button>' : '') + '</div>';
   } else if (g.step === 2) {
-    h += '<div class="card"><h2>2. Tibber (elpris)</h2>' +
-      '<p class="mut">Öppna <a href="https://developer.tibber.com/settings/access-token" target="_blank">developer.tibber.com</a>, logga in med ditt Tibber-konto och kopiera din access token.</p>' +
-      (st.keys.tibber ? '<p>✓ En token är redan sparad.</p>' : '') +
-      '<label>Tibber access token</label><textarea id="k_t" autocapitalize="none" autocomplete="off" spellcheck="false"></textarea>' +
-      '<button class="full" onclick="saveTibber(this)">' + (st.keys.tibber ? 'Spara ny token' : 'Spara och testa') + '</button>' +
-      (st.keys.tibber ? '<button class="sec full" onclick="loadHomes(this)">Behåll token och välj hem</button>' : '') +
-      '<div id="homes"></div>' +
-      '<button class="ghost full" onclick="skipTibber(this)">Hoppa över (ingen elprisstyrning)</button></div>';
+    h += '<div class="card"><h2>2. Välj pump för ' + esc(c.name) + '</h2>' +
+      '<p class="mut">Fler hus (till exempel en stuga) lägger du till senare under Inställningar → Hus och pumpar.</p>' +
+      '<div id="pods"><span class="spin"></span></div></div>';
   } else if (g.step === 3) {
-    h += '<div class="card"><h2>3. Temperaturer</h2>' +
+    h += '<div class="card"><h2>3. Elpris och temperaturer</h2>' +
+      '<label>Elområde</label>' + areaSel('s_area', c.area) +
+      chk('s_vat', c.vat, 'Visa pris inkl. moms') +
+      numField('s_mk', 'Påslag (öre/kWh, före moms)', c.markup, 0.01) +
       '<label>Pumpen används för</label><select id="s_pm"><option value="heat"' + (c.pumpMode === 'heat' ? ' selected' : '') + '>Värme</option><option value="cool"' + (c.pumpMode === 'cool' ? ' selected' : '') + '>Kyla</option></select>' +
       numField('s_comfort', 'Grundtemperatur (°C)', c.comfort) +
       numField('s_boost', 'Höj när elen är billig (°C)', c.boost) +
@@ -1883,65 +2159,47 @@ function viewGuide() {
       numField('s_min', 'Aldrig lägre än (°C)', c.minTemp) +
       numField('s_ch', 'Antal billiga timmar per dygn', c.cheapHours, 1) +
       numField('s_eh', 'Antal dyra timmar per dygn', c.expHours, 1) +
-      '<p class="mut small">Du kan ändra allt detta senare under Inställningar.</p>' +
+      '<p class="mut small">Elpriset hämtas från elprisetjustnu.se. Du kan ändra allt detta senare under Inställningar.</p>' +
       '<button class="full" onclick="guideTemps(this)">Nästa</button></div>';
   } else {
     h += '<div class="card"><h2>4. Klart!</h2>' +
-      '<p>Pump: <b>' + esc(c.podName) + '</b><br>Tibber: <b>' + esc(c.homeName || 'inte ansluten') + '</b></p>' +
-      '<p class="mut">När du trycker på Starta skapas automatiken som körs var 5:e minut, och läget sätts till ' + (c.homeId ? '<b>Elpris</b>' : '<b>Manuell</b>') + '.</p>' +
-      '<p class="mut">Lägg till fler personer (t.ex. din partner) under Inställningar → Användare.</p>' +
+      '<p>Hus: <b>' + esc(c.name) + '</b><br>Pump: <b>' + esc(c.podName) + '</b><br>Elområde: <b>' + esc(c.area) + '</b></p>' +
+      '<p class="mut">När du trycker på Starta skapas automatiken som körs var 5:e minut, och läget sätts till <b>Elpris</b>.</p>' +
+      '<p class="mut">Lägg till fler personer under Inställningar → Användare, och fler hus under Inställningar → Hus och pumpar.</p>' +
       '<button class="full" onclick="finish(this)">Starta</button></div>';
   }
   if (g.step > 1) h += '<button class="ghost" onclick="S.guide.step--;draw()">‹ Tillbaka</button>';
-  if (st.configured) h += '<button class="ghost" style="float:right" onclick="S.guide=null;draw()">Avbryt guiden</button>';
+  if (!st.needsSetup) h += '<button class="ghost" style="float:right" onclick="S.guide=null;draw()">Avbryt guiden</button>';
   render(h, false);
+  if (g.step === 2) call('listPods').then(podList).catch(function (e) { $('pods').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
 }
 
 function podList(pods) {
   var el = $('pods'); if (!el) return;
-  if (!pods.length) { el.innerHTML = '<p class="err">Inga enheter hittades på kontot.</p>'; return; }
+  if (!pods.length) { el.innerHTML = '<p class="err">Inga enheter hittades på Sensibo-kontot.</p>'; return; }
+  var used = {};
+  (S.st.allHouses || []).forEach(function (x) { if (x.id !== S.st.house && x.podName) used[x.podName] = x.name; });
   el.innerHTML = '<label>Välj pump</label>' + pods.map(function (p) {
     return '<button class="pick' + (p.id === S.st.cfg.podId ? ' on' : '') + '" onclick="pickPod(\'' + esc(p.id) + '\', this)">' + esc(p.name) +
-      (p.temp != null ? ' <span class="mut">· ' + deg(p.temp) + '°</span>' : '') + '</button>';
+      (p.temp != null ? ' <span class="mut">· ' + deg(p.temp) + '°</span>' : '') + (used[p.name] ? ' <span class="mut">· används av ' + esc(used[p.name]) + '</span>' : '') + '</button>';
   }).join('');
 }
 function saveSensibo(btn) {
-  busy(btn, call('setKey', { which: 'sensibo', value: val('k_s') }), 'Nyckeln fungerar!').then(function (r) {
-    S.st.keys.sensibo = true; $('k_s').value = ''; podList(r.pods);
+  busy(btn, call('setKey', { which: 'sensibo', value: val('k_s') }), 'Nyckeln fungerar!').then(function () {
+    S.st.keys.sensibo = true; $('k_s').value = ''; S.guide.step = 2; draw();
   });
 }
 function loadPods(btn) { busy(btn, call('listPods')).then(podList); }
 function pickPod(id, btn) {
-  busy(btn, call('selectPod', { id: id })).then(function (r) {
-    S.st.cfg.podId = r.id; S.st.cfg.podName = r.name; S.guide.step = 2; draw();
+  busy(btn, call('selectPod', { id: id }), 'Pumpen är vald').then(function (r) {
+    S.st.cfg.podId = r.id; S.st.cfg.podName = r.name;
+    if (S.guide) { S.guide.step = 3; draw(); } else refresh();
   });
-}
-function homeList(homes) {
-  var el = $('homes'); if (!el) return;
-  if (!homes.length) { el.innerHTML = '<p class="err">Inga hem hittades.</p>'; return; }
-  el.innerHTML = '<label>Välj hem</label>' + homes.map(function (x) {
-    return '<button class="pick' + (x.id === S.st.cfg.homeId ? ' on' : '') + '" onclick="pickHome(\'' + esc(x.id) + '\', this)">' + esc(x.name) + '</button>';
-  }).join('');
-}
-function saveTibber(btn) {
-  busy(btn, call('setKey', { which: 'tibber', value: val('k_t') }), 'Token fungerar!').then(function (r) {
-    S.st.keys.tibber = true; $('k_t').value = ''; homeList(r.homes);
-  });
-}
-function loadHomes(btn) { busy(btn, call('listHomes')).then(homeList); }
-function pickHome(id, btn) {
-  busy(btn, call('selectHome', { id: id })).then(function (r) {
-    S.st.cfg.homeId = r.id; S.st.cfg.homeName = r.name; S.guide.step = 3; draw();
-  });
-}
-function skipTibber(btn) {
-  if (S.st.keys.tibber && !confirm('Ta bort Tibber-anslutningen?')) return;
-  busy(btn, call('skipTibber')).then(function () { S.st.keys.tibber = false; S.st.cfg.homeId = ''; S.st.cfg.homeName = ''; S.guide.step = 3; draw(); });
 }
 function guideTemps(btn) {
-  var p = { pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), cheapHours: val('s_ch'), expHours: val('s_eh') };
+  var p = { area: val('s_area'), vat: $('s_vat').checked, markup: val('s_mk'), pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), cheapHours: val('s_ch'), expHours: val('s_eh') };
   busy(btn, call('saveSettings', p)).then(function () {
-    Object.keys(p).forEach(function (k) { S.st.cfg[k] = k === 'pumpMode' ? p[k] : Number(p[k]); });
+    Object.keys(p).forEach(function (k) { S.st.cfg[k] = (k === 'pumpMode' || k === 'area' || k === 'vat') ? p[k] : Number(p[k]); });
     S.guide.step = 4; draw();
   });
 }
