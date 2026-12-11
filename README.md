@@ -120,7 +120,7 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
 ## Säkerhet
 
 - Egna konton med lösenord. Lösenorden lagras som PBKDF2-SHA256 med salt, aldrig i klartext.
-- Inloggningen ger en sessionstoken som gäller i 90 dagar och förlängs varje dag appen används.
+- Inloggningen ger en sessionstoken som gäller i 360 dagar och förlängs varje dag appen används.
   Utloggning och lösenordsbyte avslutar sessioner.
 - **Förbli inloggad:** Safari raderar lagringen i appens ram när Safari stängs. Efter inloggningen kan du
   därför spara inloggningen i appens adress (`…/exec?k=…`) och lägga den på hemskärmen. Dela inte den

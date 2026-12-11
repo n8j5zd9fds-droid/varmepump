@@ -10,12 +10,12 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.1.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
 const AREAS_ = ['SE1', 'SE2', 'SE3', 'SE4'];
-const SESSION_DAYS = 90; // förlängs automatiskt varje dag appen används
+const SESSION_DAYS = 360; // förlängs automatiskt varje dag appen används
 const PBKDF2_ITER = 3000;
 const MAX_LOG = 80;
 const MAX_HOUSES_ = 6;
