@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.1.1';
+const APP_VERSION = '2.2.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -44,6 +44,7 @@ const HOUSE_DEFAULTS_ = {
   expHours: 4,             // antal dyraste timmar per dygn
   lowerOnlyAbove: 0,       // sänk bara om priset är över X öre/kWh
   overrideHours: 3,        // paus efter manuell ändring
+  minChangeMin: 60,        // minsta tid mellan automatiska ändringar (minuter)
   coldBoost: 2,            // "Jag fryser": så här många grader extra
   coldHours: 2,            // "Jag fryser": så här länge
   hotDrop: 2,              // "Jag svettas": så här många grader lägre
@@ -710,10 +711,28 @@ function fetchPrices_(area, now) {
   const list = today.concat(tomorrow || []).filter(function (x) {
     if (seen[x[0]]) return false; seen[x[0]] = true; return true;
   }).sort(function (a, b) { return a[0] - b[0]; });
-  let len = 3600 * 1000;
-  for (let i = 1; i < list.length; i++) if (list[i][0] - list[i - 1][0] > 0) len = Math.min(len, list[i][0] - list[i - 1][0]);
-  const pc = { fetched: now, area: area, len: len, list: list };
+  const pc = { fetched: now, area: area, len: HOUR_, list: toHourly_(list) };
   setJson_('pr_' + area, pc);
+  return pc;
+}
+
+const HOUR_ = 3600 * 1000;
+
+/** Timpris = snittet av timmens kvartspriser (timpriser lämnas som de är). Sverige ligger på hel timme mot UTC. */
+function toHourly_(list) {
+  const sum = {}, cnt = {}, keys = [];
+  list.forEach(function (x) {
+    const h = Math.floor(x[0] / HOUR_) * HOUR_;
+    if (!(h in sum)) { sum[h] = 0; cnt[h] = 0; keys.push(h); }
+    sum[h] += x[1]; cnt[h]++;
+  });
+  return keys.sort(function (a, b) { return a - b; }).map(function (h) { return [h, Math.round(sum[h] / cnt[h] * 100) / 100]; });
+}
+
+/** Sparade priser för ett elområde, alltid per timme (äldre sparade kvartspriser räknas om). */
+function readPrices_(area) {
+  const pc = getJson_('pr_' + area, null);
+  if (pc && pc.len < HOUR_) { pc.list = toHourly_(pc.list); pc.len = HOUR_; setJson_('pr_' + area, pc); }
   return pc;
 }
 
@@ -724,7 +743,7 @@ function fetchPrices_(area, now) {
  */
 function prices_(area, force) {
   const now = Date.now();
-  let pc = getJson_('pr_' + area, null);
+  let pc = readPrices_(area);
   let need = force || !pc;
   if (!need && now - pc.fetched >= 60 * 60 * 1000) {
     if (!coversNow_(pc, now)) need = true;
@@ -771,7 +790,8 @@ function plan_(H, pc) {
       if (list[j][1] >= H.lowerOnlyAbove) cls[j] = 'e';
     }
   });
-  return list.map(function (x, i) { return [x[0], x[1], cls[i], targetFor_(H, cls[i])]; });
+  const caps = hcaps_(H.id);
+  return list.map(function (x, i) { return [x[0], x[1], cls[i], clampTemp_(caps, H.pumpMode, targetFor_(H, cls[i]))]; });
 }
 
 function targetFor_(H, c) {
@@ -878,8 +898,13 @@ function runAutomation_(id, who) {
     if (sameState_(cur, d.ac)) {
       st.lastApplied = d.ac;
       msg = d.why + ' → ' + describeAc_(d.ac) + ' (redan inställt)';
+    } else if (who === 'auto' && !cold && H.mode === 'smart' && H.minChangeMin > 0 && st.lastApplied &&
+               sameState_(cur, st.lastApplied) && st.lastChangeAt && now < holdUntil_(H, st)) {
+      // Elprisplanen vill ändra, men förra ändringen är för färsk – vänta så att pumpen inte pendlar.
+      msg = d.why + ' → ' + describeAc_(d.ac) + ' från ' + fmtTime_(holdUntil_(H, st)) + ' (minsta tid mellan ändringar)';
     } else {
       const sent = applyAc_(H.podId, cur, d.ac, caps);
+      st.lastChangeAt = now;
       st.lastApplied = d.ac.on ? lastOf_(sent) : { on: false };
       msg = d.why + ' → ' + describeAc_(d.ac);
       log_(msg, who);
@@ -893,6 +918,12 @@ function runAutomation_(id, who) {
     st.lastTickMsg = msg;
     setHState_(id, st);
   }
+}
+
+/** Tidigast nästa automatiska ändring. 5 minuters marginal för att körningarna inte sker exakt på minuten. */
+function holdUntil_(H, st) {
+  const ms = H.minChangeMin * 60 * 1000;
+  return st.lastChangeAt + (ms >= 10 * 60 * 1000 ? ms - 5 * 60 * 1000 : ms);
 }
 
 const QUICK_TXT_ = { cold: 'Jag fryser', hot: 'Jag svettas' };
@@ -1014,7 +1045,7 @@ function monitor_(id) {
   const now = Date.now();
   let pod = null, podErr = '';
   try { pod = getPod_(H.podId, 60 * 1000); } catch (e) { podErr = cleanErr_(e); }
-  const pc = getJson_('pr_' + H.area, null);
+  const pc = readPrices_(H.area);
   const cur = pc ? planNow_(plan_(H, pc), pc.len, now) : null;
   const st = hstate_(id);
 
@@ -1169,7 +1200,7 @@ function status_(user, p) {
 const HOUSE_NUM_ = {
   comfort: [10, 30], boost: [0, 5], lower: [0, 10], minTemp: [8, 30], awayTemp: [8, 30],
   cheapHours: [0, 12], expHours: [0, 12], lowerOnlyAbove: [0, 2000], coldBoost: [0.5, 5], coldHours: [0.5, 8],
-  hotDrop: [0.5, 5], hotHours: [0.5, 8], overrideHours: [0, 24], markup: [0, 300]
+  hotDrop: [0.5, 5], hotHours: [0.5, 8], overrideHours: [0, 24], markup: [0, 300], minChangeMin: [0, 240]
 };
 
 function saveSettings_(p, user) {
@@ -1656,6 +1687,15 @@ function viewHome() {
   render(h, true);
 }
 
+/* Samma avrundning som servern: närmaste temperatur i pumpens lista. */
+function clampT(st, t) {
+  var m = st.cfg.pumpMode, v = st.caps && st.caps[m] && st.caps[m].t;
+  if (!v || !v.length) return Math.round(t);
+  var best = v[0];
+  v.forEach(function (x) { if (Math.abs(x - t) < Math.abs(best - t)) best = x; });
+  return best;
+}
+
 /* Läget styr vilken temperatur − och + ändrar:
    Elpris = grundtemperaturen, Borta = borta-temperaturen, Manuell = pumpen direkt. */
 function modeControl(st) {
@@ -1670,7 +1710,8 @@ function modeControl(st) {
     if (c.mode === 'smart') {
       var heat = c.pumpMode !== 'cool';
       var cheap = heat ? b + c.boost : b - c.boost, dear = heat ? Math.max(c.minTemp, b - c.lower) : b + c.lower;
-      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(cheap) + '° · normal ' + deg(b) + '° · dyr el ' + deg(dear) + '°</p>';
+      // Visa det pumpen faktiskt får: närmaste temperatur som pumpen klarar.
+      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(clampT(st, cheap)) + '° · normal ' + deg(clampT(st, b)) + '° · dyr el ' + deg(clampT(st, dear)) + '°</p>';
     }
     h += '<p id="sendst" class="small" style="margin:6px 0 0;text-align:center;min-height:1.4em;color:var(--acc)">' + esc(S.sendMsg || '') + '</p>';
   } else if (c.mode === 'manual') {
@@ -1935,6 +1976,7 @@ function viewSettings() {
       numField('s_hh', '"Jag svettas": så här länge (timmar)', c.hotHours) +
       chk('s_re', c.respectExternal, 'Pausa när någon ändrar med fjärrkontrollen (eller Sensibo-appen)') +
       numField('s_oh', 'Pausa så här länge (timmar)', c.overrideHours, 1) +
+      numField('s_mc', 'Minsta tid mellan automatiska ändringar (minuter, 0 = ingen)', c.minChangeMin, 15) +
       (a ? '<h2 style="margin-top:18px">' + nm + ' – varningar</h2>' +
         chk('s_aoff', c.alertOffline, 'Mejla om Sensibo är offline (efter 30 min)') +
         numField('s_alt', 'Mejla om det blir kallare än (°C inne, 0 = av)', c.alertLowTemp) : '') +
@@ -2025,7 +2067,7 @@ function saveSettings(btn) {
   var p = {
     area: val('s_area'), vat: $('s_vat').checked, markup: val('s_mk'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
     pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), awayTemp: val('s_away'),
-    coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), overrideHours: val('s_oh'), respectExternal: $('s_re').checked
+    coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), overrideHours: val('s_oh'), minChangeMin: val('s_mc'), respectExternal: $('s_re').checked
   };
   if ($('s_aoff')) { p.alertOffline = $('s_aoff').checked; p.alertLowTemp = val('s_alt'); }
   busy(btn, call('saveSettings', p), 'Sparat för ' + houseName()).then(function () { refresh(); });

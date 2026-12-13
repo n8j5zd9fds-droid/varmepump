@@ -76,7 +76,12 @@ Per hus väljer du **elområde** (SE1–SE4), om priset ska visas **inkl. moms**
 
 Varje dygn markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
 och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigräns).
-Övrig tid gäller grundtemperaturen. Med kvartspriser räknas det per kvart (N timmar = 4·N kvartar).
+Övrig tid gäller grundtemperaturen. Styrningen sker per **hel timme**: när elprisetjustnu.se har
+kvartspriser räknas timpriset som snittet av timmens fyra kvartar, och både Elpris-grafen och historiken
+visar timpriser. Börvärdet ändras alltså bara vid timskifte, och automatiken väntar dessutom minst
+**60 minuter** mellan två automatiska ändringar (*Minsta tid mellan automatiska ändringar*, per hus, 0 = av).
+Det du själv gör i appen (läge, − och +, Jag fryser) skickas direkt. Temperaturerna som visas
+(billig el / normal / dyr el) är de som faktiskt skickas, avrundade till de steg pumpen klarar.
 Automatiken läser av rumstemperaturen och pumpen var 5:e minut och skickar bara kommandon när något behöver ändras.
 
 Elpriset hämtas från elprisetjustnu.se (kvartspriser när de finns, annars timpriser) **en gång per dygn
