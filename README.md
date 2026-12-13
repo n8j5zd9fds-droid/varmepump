@@ -74,7 +74,7 @@ kontrollera elområdet under Inställningar. Tibber-token och Tibber-hem raderas
 Per hus väljer du **elområde** (SE1–SE4), om priset ska visas **inkl. moms** och ditt **påslag** i öre/kWh
 (läggs på spotpriset före moms). Visat pris = (spotpris + påslag) × 1,25 med moms.
 
-Varje dygn markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
+Under varje planperiod (se nedan) markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
 och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigräns).
 Övrig tid gäller grundtemperaturen. Styrningen sker per **hel timme**: när elprisetjustnu.se har
 kvartspriser räknas timpriset som snittet av timmens fyra kvartar, och både Elpris-grafen och historiken
@@ -84,12 +84,17 @@ Det du själv gör i appen (läge, − och +, Jag fryser) skickas direkt. Temper
 (billig el / normal / dyr el) är de som faktiskt skickas, avrundade till de steg pumpen klarar.
 Automatiken läser av rumstemperaturen och pumpen var 5:e minut och skickar bara kommandon när något behöver ändras.
 
-Elpriset hämtas från elprisetjustnu.se (kvartspriser när de finns, annars timpriser) **en gång per dygn
-och elområde**, från kl. 18:00 (morgondagens priser publiceras runt kl. 13). Lyckas det inte görs ett nytt
-försök en gång i timmen – aldrig oftare. Under tiden används **senast hämtade priser**, och appen visar en
-varning. Saknas morgondagens priser fortfarande kl. 22 får du ett mejl. Finns inget pris alls för
-just nu går pumpen i läget Elpris på **grundtemperaturen** tills priserna kommer. När du öppnar appen
-visas senaste avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
+Elpriset hämtas från elprisetjustnu.se (kvartspriser blir timpriser). Morgondagens priser hämtas
+från **kl. 13:30** och sedan **var 15:e minut** tills de finns kompletta, som längst till kl. 23:00. Ett dygn
+godkänns bara om datumet stämmer och alla kvartar/timmar finns (96 kvartar, 92 eller 100 när sommartid
+börjar/slutar). Tomma, ofullständiga eller felaktiga svar sparas aldrig och skriver aldrig över giltiga priser.
+Saknas morgondagens priser kl. 16 visar startsidan *Morgondagens priser är försenade*. Saknas de kl. 23 får
+du ett mejl och pumpen går på **grundtemperaturen** tills priserna finns (appen fortsätter efter midnatt att
+försöka hämta dagens priser var 15:e minut). Svarar sidan inte används de priser som redan är sparade.
+
+Billiga och dyra timmar planeras för perioden **kl. 13 till kl. 13 nästa dag**, så eftermiddagen, kvällen
+och natten jämförs med varandra när morgondagens priser finns. När du öppnar appen visas senaste
+avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
 
 Lägen: **Elpris** (automatik), **Manuell** (du styr pumpen själv), **Borta** (fast låg temperatur), **Av**.
 Knapparna − och + på startsidan ändrar grundtemperaturen i läget Elpris, borta-temperaturen i läget
@@ -115,7 +120,7 @@ Fliken **Historik** visar innetemperatur, inställd temperatur och elpris för s
 Under *Inställningar → Varningar via mejl* anger du upp till 3 mejladresser (gäller alla hus). Mejlen
 börjar med husets namn. Du får mejl när
 - Sensibo inte svarar eller enheten är offline (efter 30 min, kan stängas av per hus),
-- morgondagens elpris fortfarande saknas kl. 22 (i läget Elpris),
+- morgondagens elpris fortfarande saknas kl. 23 (pumpen går då på grundtemperaturen) (i läget Elpris),
 - det varit kallare inne än husets gräns i 30 min (standard 15°, 0 = av, per hus),
 - automatiken har stannat (kontrolleras varje natt, triggers återskapas automatiskt),
 
@@ -145,7 +150,7 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 
 ## Kvoter och data
 
-288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt två anrop till
+288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
 elprisetjustnu.se per elområde och dygn: cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.

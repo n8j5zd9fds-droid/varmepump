@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.4.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -674,22 +674,24 @@ function sameState_(a, b) {
  *  Elpris (elprisetjustnu.se, spotpris per elområde)
  * ============================================================ */
 
-const PRICE_FETCH_FROM_ = '18:00';   // första försöket att hämta morgondagens priser
-const PRICE_ALERT_FROM_ = '22:00';   // mejla om morgondagens priser fortfarande saknas
-const PRICE_TOMORROW_FROM_ = '13:00'; // morgondagens priser publiceras runt kl. 13
+const PRICE_TRY_FROM_ = '13:30';   // börja försöka hämta morgondagens priser
+const PRICE_TRY_UNTIL_ = '23:00';  // sluta försöka (morgondagen); därefter grundtemperatur tills priser finns
+const PRICE_LATE_FROM_ = '16:00';  // visa "försenade" på startsidan
+const PRICE_ALERT_FROM_ = '23:00'; // mejla om morgondagens priser fortfarande saknas
+const PRICE_RETRY_MIN_ = 15;       // minuter mellan försöken
+const PLAN_FROM_H_ = 13;           // planperiod: kl. 13 ett dygn till kl. 13 nästa (över dygnsskiftet)
+const HOUR_ = 3600 * 1000;
 
-function hasTomorrow_(pc, now) {
-  const k = dayKey_(now + 864e5);
-  return !!pc && pc.list.some(function (x) { return dayKey_(x[0]) === k; });
-}
+function hm_(ms) { return Utilities.formatDate(new Date(ms), TZ, 'HH:mm'); }
+function tomorrowKey_(now) { return dayKey_(now + 864e5); }
+function hasDay_(pc, k) { return !!(pc && pc.days && pc.days[k]); }
+function hasTomorrow_(pc, now) { return hasDay_(pc, tomorrowKey_(now)); }
+/** Morgondagens priser saknas efter kl. 23 – då körs grundtemperaturen tills de finns. */
+function pricesLate_(pc, now) { return hm_(now) >= PRICE_ALERT_FROM_ && !hasTomorrow_(pc, now); }
 
-function coversNow_(pc, t) {
-  return !!pc && pc.list.some(function (x) { return x[0] <= t && t < x[0] + pc.len; });
-}
-
-/** Ett dygns priser: [[start-ms, öre/kWh exkl. moms], ...] eller null om dygnet inte är publicerat. */
-function fetchPriceDay_(area, ms) {
-  const url = PRICE_URL + Utilities.formatDate(new Date(ms), TZ, 'yyyy/MM-dd') + '_' + area + '.json';
+/** Rått svar för ett dygn från elprisetjustnu.se, eller null om dygnet inte är publicerat än. */
+function fetchPriceDay_(area, dayK) {
+  const url = PRICE_URL + dayK.slice(0, 4) + '/' + dayK.slice(5) + '_' + area + '.json';
   let r;
   try { r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } }); }
   catch (e) { throw new Error('Kunde inte nå elprisetjustnu.se: ' + cleanErr_(e)); }
@@ -699,27 +701,49 @@ function fetchPriceDay_(area, ms) {
   let j = null;
   try { j = JSON.parse(r.getContentText()); } catch (e) {}
   if (!Array.isArray(j)) throw new Error('elprisetjustnu.se gav ett ogiltigt svar');
-  return j.map(function (x) {
-    return [new Date(x.time_start).getTime(), Math.round(Number(x.SEK_per_kWh) * 10000) / 100];
-  }).filter(function (x) { return isFinite(x[0]) && isFinite(x[1]); });
+  if (!j.length) return null;
+  return j;
 }
 
-/** Hämtar idag (och i morgon efter kl. 13). Kvartspriser om de finns, annars timpriser. */
-function fetchPrices_(area, now) {
-  const today = fetchPriceDay_(area, now);
-  if (!today || !today.length) throw new Error('elprisetjustnu.se har inga priser för idag i ' + area);
-  let tomorrow = null;
-  if (Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_TOMORROW_FROM_) tomorrow = fetchPriceDay_(area, now + 864e5);
-  const seen = {};
-  const list = today.concat(tomorrow || []).filter(function (x) {
-    if (seen[x[0]]) return false; seen[x[0]] = true; return true;
-  }).sort(function (a, b) { return a[0] - b[0]; });
-  const pc = { fetched: now, area: area, len: HOUR_, list: toHourly_(list) };
-  setJson_('pr_' + area, pc);
+/**
+ * Godkänner ett dygns priser bara om allt stämmer: rätt datum, start kl. 00:00, jämna steg om
+ * 15 eller 60 minuter utan luckor, och hela dygnet (96 kvartar, 92/100 när sommartid börjar/slutar;
+ * 24/23/25 timmar). Returnerar timpriser [[start, öre exkl. moms], ...] eller kastar ett fel.
+ */
+function validDay_(raw, dayK) {
+  const bad = function (why) { throw new Error('Ofullständiga priser för ' + dayK + ' (' + why + ')'); };
+  const rows = raw.map(function (x) {
+    return [new Date(x && x.time_start).getTime(), Number(x && x.SEK_per_kWh)];
+  });
+  if (rows.length < 23) bad(rows.length + ' st');
+  const step = rows[1][0] - rows[0][0];
+  if (step !== 15 * 60 * 1000 && step !== HOUR_) bad('oväntat intervall');
+  const first = rows[0][0];
+  if (!isFinite(first) || dayKey_(first) !== dayK || hm_(first) !== '00:00') bad('fel startdatum');
+  for (let i = 0; i < rows.length; i++) {
+    if (!isFinite(rows[i][0]) || rows[i][0] !== first + i * step) bad('lucka i tiderna');
+    if (!isFinite(rows[i][1]) || Math.abs(rows[i][1]) > 100) bad('ogiltigt pris');
+    if (dayKey_(rows[i][0]) !== dayK) bad('fel datum');
+  }
+  // Dygnets längd: nästa midnatt är 23, 24 eller 25 timmar efter denna.
+  const hours = [24, 23, 25].filter(function (h) { const t = first + h * HOUR_; return hm_(t) === '00:00' && dayKey_(t) !== dayK; })[0];
+  if (!hours) bad('kunde inte avgöra dygnets längd');
+  if (rows.length * step !== hours * HOUR_) bad(rows.length + ' av ' + (hours * HOUR_ / step) + (step === HOUR_ ? ' timmar' : ' kvartar'));
+  return toHourly_(rows.map(function (x) { return [x[0], Math.round(x[1] * 10000) / 100]; }));
+}
+
+/** Lägger in ett godkänt dygn i de sparade priserna. Gamla dygn (före i går) tas bort. */
+function mergeDay_(pc, area, dayK, list, now) {
+  pc = pc ? JSON.parse(JSON.stringify(pc)) : { area: area, len: HOUR_, list: [], days: {} };
+  pc.days = pc.days || {};
+  const keep = dayKey_(now - 864e5);
+  pc.list = pc.list.filter(function (x) { const k = dayKey_(x[0]); return k !== dayK && k >= keep; }).concat(list)
+    .sort(function (a, b) { return a[0] - b[0]; });
+  pc.days[dayK] = true;
+  Object.keys(pc.days).forEach(function (k) { if (k < keep) delete pc.days[k]; });
+  pc.fetched = now; pc.len = HOUR_; pc.area = area;
   return pc;
 }
-
-const HOUR_ = 3600 * 1000;
 
 /** Timpris = snittet av timmens kvartspriser (timpriser lämnas som de är). Sverige ligger på hel timme mot UTC. */
 function toHourly_(list) {
@@ -732,36 +756,56 @@ function toHourly_(list) {
   return keys.sort(function (a, b) { return a - b; }).map(function (h) { return [h, Math.round(sum[h] / cnt[h] * 100) / 100]; });
 }
 
-/** Sparade priser för ett elområde, alltid per timme (äldre sparade kvartspriser räknas om). */
+/** Sparade priser för ett elområde, alltid per timme. Äldre sparade data räknas om. */
 function readPrices_(area) {
   const pc = getJson_('pr_' + area, null);
-  if (pc && pc.len < HOUR_) { pc.list = toHourly_(pc.list); pc.len = HOUR_; setJson_('pr_' + area, pc); }
+  if (!pc) return null;
+  let changed = false;
+  if (pc.len < HOUR_) { pc.list = toHourly_(pc.list); pc.len = HOUR_; changed = true; }
+  if (!pc.days) {   // från äldre version: ett dygn räknas som komplett om alla timmar finns
+    const n = {}; pc.days = {};
+    pc.list.forEach(function (x) { const k = dayKey_(x[0]); n[k] = (n[k] || 0) + 1; });
+    Object.keys(n).forEach(function (k) { if (n[k] >= 23) pc.days[k] = true; });
+    changed = true;
+  }
+  if (changed) setJson_('pr_' + area, pc);
   return pc;
 }
 
 /**
- * Elpriser för ett elområde. Hämtar bara när det behövs: en gång per dygn från kl. 18
- * (då finns morgondagens priser med god marginal). Misslyckas det görs ett nytt försök
- * en gång i timmen; under tiden används senast hämtade priser. Returnerar { pc, err }.
+ * Elpriser för ett elområde. Dagens priser hämtas om de saknas. Morgondagens hämtas från 13:30
+ * och sedan var 15:e minut tills de finns kompletta, som längst till 23:00. Bara kompletta och
+ * kontrollerade dygn sparas – ett felaktigt svar skriver aldrig över giltiga priser.
+ * Returnerar { pc, err } där err bara gäller om dagens priser saknas.
  */
 function prices_(area, force) {
   const now = Date.now();
   let pc = readPrices_(area);
-  let need = force || !pc;
-  if (!need && now - pc.fetched >= 60 * 60 * 1000) {
-    if (!coversNow_(pc, now)) need = true;
-    else if (Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_FETCH_FROM_ && !hasTomorrow_(pc, now)) need = true;
-  }
-  if (!need) return { pc: pc, err: '' };
+  const todayK = dayKey_(now), tomK = tomorrowKey_(now), t = hm_(now);
+  const needToday = !hasDay_(pc, todayK);
+  const needTom = t >= PRICE_TRY_FROM_ && t < PRICE_TRY_UNTIL_ && !hasDay_(pc, tomK);
+  if (!needToday && !needTom) return { pc: pc, err: '' };
   const cache = CacheService.getScriptCache();
-  const failed = cache.get('pf_' + area);
-  if (failed && !force) return { pc: pc, err: failed };
-  try { return { pc: fetchPrices_(area, now), err: '' }; }
-  catch (e) {
-    const m = cleanErr_(e);
-    cache.put('pf_' + area, m, 60 * 60);
-    return { pc: pc, err: m };
-  }
+  const gate = cache.get('pa_' + area);   // senaste försöket, med felet för dagens priser
+  if (gate !== null && !force) return { pc: pc, err: needToday ? (gate.slice(1) || 'väntar på nytt försök') : '' };
+  let err = '', changed = false;
+  const tries = [];
+  if (needToday) tries.push(todayK);
+  if (needTom) tries.push(tomK);
+  tries.forEach(function (k) {
+    try {
+      const raw = fetchPriceDay_(area, k);
+      if (!raw) { if (k === todayK) err = 'elprisetjustnu.se har inga priser för idag i ' + area; return; }
+      pc = mergeDay_(pc, area, k, validDay_(raw, k), now);
+      changed = true;
+    } catch (e) {
+      if (k === todayK) err = cleanErr_(e);
+      else log_('Morgondagens elpris ' + area + ': ' + cleanErr_(e), 'auto');
+    }
+  });
+  if (changed) setJson_('pr_' + area, pc);
+  if (!hasDay_(pc, todayK) || (needTom && !hasDay_(pc, tomK))) cache.put('pa_' + area, 'x' + err, PRICE_RETRY_MIN_ * 60 - 30);
+  return { pc: pc, err: hasDay_(pc, todayK) ? '' : err };
 }
 
 /** Priset som visas för huset: (spotpris + påslag) × moms. */
@@ -770,23 +814,27 @@ function shownPrice_(H, ore) {
   return Math.round(v * 100) / 100;
 }
 
+/** Planperiod för en tidpunkt: från kl. 13 ett dygn till kl. 13 nästa. */
+function periodKey_(ms) {
+  return Number(Utilities.formatDate(new Date(ms), TZ, 'H')) >= PLAN_FROM_H_ ? dayKey_(ms) : dayKey_(ms - 15 * HOUR_);
+}
+
 /**
- * Plan: för varje dygn markeras de billigaste "cheapHours" timmarna som billiga
- * och de dyraste "expHours" timmarna som dyra. Returnerar [start, öre (som visas), klass, måltemp].
+ * Plan: perioden kl. 13–13 (t.ex. i eftermiddag, i kväll och i natt) planeras tillsammans när
+ * morgondagens priser finns. De billigaste "cheapHours" timmarna blir billiga och de dyraste
+ * "expHours" dyra. Saknas morgondagen planeras det som finns. Returnerar [start, öre (som visas), klass, måltemp].
  * klass: c = billigt, n = normalt, e = dyrt
  */
 function plan_(H, pc) {
   if (!pc || !pc.list.length) return [];
-  const len = pc.len;
-  const perHour = 3600 * 1000 / len;
   const list = pc.list.map(function (x) { return [x[0], shownPrice_(H, x[1])]; });
-  const days = {};
-  list.forEach(function (x, i) { const k = dayKey_(x[0]); (days[k] = days[k] || []).push(i); });
+  const per = {};
+  list.forEach(function (x, i) { const k = periodKey_(x[0]); (per[k] = per[k] || []).push(i); });
   const cls = list.map(function () { return 'n'; });
-  Object.keys(days).forEach(function (k) {
-    const idx = days[k].slice().sort(function (a, b) { return list[a][1] - list[b][1]; });
-    const nC = Math.min(idx.length, Math.round(H.cheapHours * perHour));
-    const nE = Math.min(idx.length - nC, Math.round(H.expHours * perHour));
+  Object.keys(per).forEach(function (k) {
+    const idx = per[k].slice().sort(function (a, b) { return list[a][1] - list[b][1] || list[a][0] - list[b][0]; });
+    const nC = Math.min(idx.length, Math.round(H.cheapHours));
+    const nE = Math.min(idx.length - nC, Math.round(H.expHours));
     for (let i = 0; i < nC; i++) cls[idx[i]] = 'c';
     for (let i = 0; i < nE; i++) {
       const j = idx[idx.length - 1 - i];
@@ -795,6 +843,12 @@ function plan_(H, pc) {
   });
   const caps = hcaps_(H.id);
   return list.map(function (x, i) { return [x[0], x[1], cls[i], clampTemp_(caps, H.pumpMode, targetFor_(H, cls[i]))]; });
+}
+
+/** Planens timme just nu, eller null om pris saknas (eller morgondagens saknas efter kl. 23). */
+function planCur_(H, pc, now) {
+  if (!pc || pricesLate_(pc, now)) return null;
+  return planNow_(plan_(H, pc), pc.len, now);
 }
 
 function targetFor_(H, c) {
@@ -825,11 +879,11 @@ function desired_(H, pc, now) {
     return { ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, H.awayTemp) }, why: 'Borta-läge' };
   }
   if (H.mode === 'smart') {
-    const cur = pc ? planNow_(plan_(H, pc), pc.len, now) : null;
+    const cur = planCur_(H, pc, now);
     const t = cur ? cur[3] : H.comfort;
     return {
       ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, t) },
-      why: cur ? CLS_TXT_[cur[2]] : 'Elpris saknas – grundtemperatur'
+      why: cur ? CLS_TXT_[cur[2]] : (pc && pricesLate_(pc, now) ? 'Morgondagens elpris saknas – grundtemperatur' : 'Elpris saknas – grundtemperatur')
     };
   }
   return null;
@@ -1051,7 +1105,7 @@ function monitor_(id) {
   let pod = null, podErr = '';
   try { pod = getPod_(H.podId, 60 * 1000); } catch (e) { podErr = cleanErr_(e); }
   const pc = readPrices_(H.area);
-  const cur = pc ? planNow_(plan_(H, pc), pc.len, now) : null;
+  const cur = planCur_(H, pc, now);
   const st = hstate_(id);
 
   if (pod) addHistory_(id, now, pod, cur ? cur[1] : null);
@@ -1061,13 +1115,12 @@ function monitor_(id) {
     H.name + ': Sensibo svarar inte',
     podErr ? 'Appen får inte kontakt med Sensibo för ' + H.name + ': ' + podErr
            : 'Sensibo-enheten i ' + H.name + ' är offline. Kontrollera ström och wifi.');
-  const late = Utilities.formatDate(new Date(now), TZ, 'HH:mm') >= PRICE_ALERT_FROM_ && !hasTomorrow_(pc, now);
-  checkAlert_(al, 'price', H.mode === 'smart' && (!cur || late), 0,
+  const late = pricesLate_(pc, now);
+  checkAlert_(al, 'price', H.mode === 'smart' && !cur, 0,
     H.name + ': Elpris saknas',
-    (cur ? 'Morgondagens elpris för ' + H.area + ' har inte gått att hämta från elprisetjustnu.se (försökt varje timme sedan kl. ' + PRICE_FETCH_FROM_.slice(0, 2) + ').'
-         : 'Det finns inget elpris för just nu i ' + H.area + '.') +
-    ' Appen fortsätter försöka en gång i timmen. Så länge priser saknas går pumpen på grundtemperaturen ' +
-    H.comfort + '° i läget Elpris.');
+    (late ? 'Morgondagens elpris för ' + H.area + ' har inte kommit från elprisetjustnu.se (försökt var 15:e minut sedan kl. ' + PRICE_TRY_FROM_ + ').'
+          : 'Det finns inget elpris för just nu i ' + H.area + '.') +
+    ' Pumpen går på grundtemperaturen ' + H.comfort + '° i läget Elpris tills priser finns.');
   const t = pod && pod.temp;
   checkAlert_(al, 'lowtemp', H.alertLowTemp > 0 && t != null && t < H.alertLowTemp, 30,
     H.name + ': Kallt inne (' + (t != null ? String(Math.round(t * 10) / 10).replace('.', ',') : '?') + '°)',
@@ -1190,12 +1243,15 @@ function status_(user, p) {
     const todayKey = dayKey_(now);
     const plan = plan_(H, pc);
     out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
-    out.now = planNow_(plan, pc.len, now);
+    out.now = planCur_(H, pc, now);
   }
-  if (pr.err || !out.now) {
-    out.priceErr = (out.now ? 'Elpriset kunde inte hämtas från elprisetjustnu.se – appen använder senast hämtade priser.'
-                            : 'Elpris saknas just nu – i läget Elpris går pumpen på grundtemperaturen ' + String(H.comfort).replace('.', ',') + '°.') +
+  const late = pricesLate_(pc, now);
+  if (!out.now) {
+    out.priceErr = (late ? 'Morgondagens elpris saknas – i läget Elpris går pumpen på grundtemperaturen ' + String(H.comfort).replace('.', ',') + '° tills priserna kommer.'
+                         : 'Elpris saknas just nu – i läget Elpris går pumpen på grundtemperaturen ' + String(H.comfort).replace('.', ',') + '°.') +
       (pr.err ? ' (' + pr.err + ')' : '');
+  } else if (hm_(now) >= PRICE_LATE_FROM_ && !hasTomorrow_(pc, now)) {
+    out.priceLate = 'Morgondagens priser är försenade. Appen försöker var 15:e minut till kl. 23.';
   }
   const d = !out.configured ? null : (st.coldUntil > now ? coldDesired_(H, pc, st, now) : desired_(H, pc, now));
   if (d) out.desired = { text: describeAc_(d.ac), why: d.why };
@@ -1653,6 +1709,7 @@ function viewHome() {
     '<a href="#" onclick="showUpd();return false">Uppdatera</a></div>';
   if (st.podErr) h += '<div class="banner">' + esc(st.podErr) + '</div>';
   if (st.priceErr && c.mode === 'smart') h += '<div class="banner">' + esc(st.priceErr) + '</div>';
+  else if (st.priceLate && c.mode === 'smart') h += '<div class="banner">' + esc(st.priceLate) + '</div>';
   if (pod && !pod.alive) h += '<div class="banner">Sensibo-enheten verkar vara offline.</div>';
   h += '<div class="card"><div class="row between"><div><div class="big">' + deg(pod && pod.temp) + '°</div>' +
     '<div class="mut">Inne' + (pod && pod.hum != null ? ' · ' + Math.round(pod.hum) + ' %' : '') + (pod && pod.at ? ' · ' + fmtT(pod.at) : '') + '</div></div>' +
@@ -1926,6 +1983,7 @@ function viewPrices() {
   h += '<p class="mut" style="margin-top:-6px">Elområde <b>' + esc(c.area) + '</b> · spotpris från elprisetjustnu.se' +
     (Number(c.markup) ? ' + påslag ' + esc(String(c.markup).replace('.', ',')) + ' öre' : '') + (c.vat ? ', inkl. moms' : ', exkl. moms') + '</p>';
   if (st.priceErr) h += '<div class="banner">' + esc(st.priceErr) + '</div>';
+  else if (st.priceLate) h += '<div class="banner">' + esc(st.priceLate) + '</div>';
   var groups = {};
   st.plan.forEach(function (x) { var k = dayK(x[0]); (groups[k] = groups[k] || []).push(x); });
   var today = dayK(Date.now());
@@ -1938,7 +1996,7 @@ function viewPrices() {
       chartHtml(g, st.len) + '</div>';
   });
   if (!Object.keys(groups).some(function (k) { return k !== today; })) h += '<p class="mut">Morgondagens priser hämtas från kl. 18.</p>';
-  if (st.priceFetched) h += '<p class="mut small">Elpriset hämtades senast ' + fmtDT(st.priceFetched) + '. Det hämtas en gång per dygn.</p>';
+  if (st.priceFetched) h += '<p class="mut small">Elpriset hämtades senast ' + fmtDT(st.priceFetched) + '. Morgondagens priser hämtas från kl. 13:30 (nytt försök var 15:e minut tills de finns).</p>';
   var now = Date.now();
   var rows = st.plan.filter(function (x) { return x[0] + st.len > now; }).slice(0, st.len < 3600000 ? 96 : 30);
   h += '<div class="card"><h2>Plan</h2><ul class="list">' + rows.map(function (x) {
@@ -1971,7 +2029,7 @@ function viewSettings() {
       numField('s_ch', 'Antal billiga timmar per dygn', c.cheapHours, 1) +
       numField('s_eh', 'Antal dyra timmar per dygn', c.expHours, 1) +
       numField('s_loa', 'Sänk bara om priset är över (öre/kWh, som det visas, 0 = alltid)', c.lowerOnlyAbove, 1) +
-      '<p class="mut small">Priserna hämtas en gång per dygn från elprisetjustnu.se. Svarar sidan inte används senast hämtade priser, annars grundtemperaturen.</p></div>';
+      '<p class="mut small">Morgondagens priser hämtas från elprisetjustnu.se från kl. 13:30, var 15:e minut tills de finns. Bara kompletta dygn sparas. Billiga och dyra timmar planeras från kl. 13 till kl. 13 nästa dag, så kvällen och natten räknas ihop. Saknas morgondagens priser kl. 23 går pumpen på grundtemperaturen tills de kommer.</p></div>';
     h += '<div class="card"><h2>' + nm + ' – temperaturer</h2>' +
       '<label>Pumpen används för</label><select id="s_pm"><option value="heat"' + (c.pumpMode === 'heat' ? ' selected' : '') + '>Värme</option><option value="cool"' + (c.pumpMode === 'cool' ? ' selected' : '') + '>Kyla</option></select>' +
       numField('s_comfort', 'Grundtemperatur (°C, gäller också när elpris saknas)', c.comfort) +
