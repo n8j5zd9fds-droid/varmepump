@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -43,13 +43,12 @@ const HOUSE_DEFAULTS_ = {
   cheapHours: 4,           // antal billigaste timmar per dygn
   expHours: 4,             // antal dyraste timmar per dygn
   lowerOnlyAbove: 0,       // sänk bara om priset är över X öre/kWh
-  overrideHours: 3,        // paus efter manuell ändring
   minChangeMin: 60,        // minsta tid mellan automatiska ändringar (minuter)
   coldBoost: 2,            // "Jag fryser": så här många grader extra
   coldHours: 2,            // "Jag fryser": så här länge
   hotDrop: 2,              // "Jag svettas": så här många grader lägre
   hotHours: 2,             // "Jag svettas": så här länge
-  respectExternal: true,   // pausa om någon ändrar med fjärrkontroll/Sensibo-appen
+  respectExternal: true,   // fjärrkontrollen/Sensibo-appen tar över tills någon trycker i appen
   alertOffline: true,      // mejla om Sensibo är offline
   alertLowTemp: 15,        // mejla om det blir kallare än så här inne (0 = av)
   users: null              // null = alla användare ser huset, annars lista med användar-id
@@ -334,6 +333,10 @@ function cleanErr_(e) {
 }
 
 function fmtTime_(ms) { return Utilities.formatDate(new Date(ms), TZ, 'HH:mm'); }
+/** "14:05" i dag, annars "12/12 14:05". */
+function fmtWhen_(ms) {
+  return dayKey_(ms) === dayKey_(Date.now()) ? fmtTime_(ms) : Utilities.formatDate(new Date(ms), TZ, 'd/M HH:mm');
+}
 function dayKey_(ms) { return Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd'); }
 
 function num_(v, min, max, def, per) {
@@ -876,21 +879,25 @@ function runAutomation_(id, who) {
     }
 
     if (!cold && H.mode === 'manual') { msg = 'Manuellt läge – automatiken väntar'; return msg; }
-    if (!cold && st.overrideUntil && now < st.overrideUntil) { msg = 'Pausad till ' + fmtTime_(st.overrideUntil); return msg; }
-    if (st.overrideUntil && now >= st.overrideUntil) {
-      st.overrideUntil = 0; st.lastApplied = null;
-      log_('Pausen är slut – automatiken tar över igen', 'auto');
+    if (st.overrideUntil !== undefined) {   // tidsbegränsad paus från äldre versioner
+      if (st.overrideUntil > now) st.remoteSince = now;
+      delete st.overrideUntil;
+    }
+    if (st.remoteSince) {
+      if (H.respectExternal) { msg = 'Fjärrkontrollen styr sedan ' + fmtWhen_(st.remoteSince) + ' – appen väntar'; return msg; }
+      st.remoteSince = 0; st.lastApplied = null;   // kryssrutan avstängd: appen styr igen
     }
 
     const d = cold ? coldDesired_(H, pc, st, now) : desired_(H, pc, now);
     const pod = getPod_(H.podId, true);
     const cur = pod.acState || {};
 
-    if (H.respectExternal && H.overrideHours > 0 && st.lastApplied && !sameState_(cur, st.lastApplied)) {
-      st.overrideUntil = now + H.overrideHours * 3600 * 1000;
+    if (H.respectExternal && st.lastApplied && !sameState_(cur, st.lastApplied)) {
+      // Någon har ändrat med fjärrkontrollen eller Sensibo-appen: den ändringen gäller tills någon trycker i appen.
+      st.remoteSince = now;
       st.lastApplied = null;
       if (cold) { st.coldUntil = 0; st.coldPrev = null; }
-      msg = 'Ändring utanför appen (' + describeAc_(cur) + ') – pausar till ' + fmtTime_(st.overrideUntil);
+      msg = 'Fjärrkontrollen tog över (' + describeAc_(cur) + ') – appen skickar inget förrän någon trycker i appen';
       log_(msg, 'auto');
       return msg;
     }
@@ -966,7 +973,7 @@ function cold_(H, p, user) {
       const from = active && st.coldDir === dir ? st.coldUntil : now;
       st.coldUntil = Math.min(from + hours * 3600 * 1000, now + 12 * 3600 * 1000);
       st.coldDir = dir;
-      st.overrideUntil = 0;
+      st.remoteSince = 0; delete st.overrideUntil;
       log_(QUICK_TXT_[dir] + '! ' + (dir === 'hot' ? '−' + H.hotDrop : '+' + H.coldBoost) + '° till ' + fmtTime_(st.coldUntil), user.n);
     } else {
       if (!active) return 'Inte aktivt';
@@ -985,7 +992,7 @@ function setMode_(H, p, user) {
   return withLock_(function () {
     updateHouse_(H.id, { mode: mode });
     const st = hstate_(H.id);
-    st.overrideUntil = 0; st.lastApplied = null; st.lastTick = 0; st.coldUntil = 0; st.coldPrev = null;
+    st.remoteSince = 0; delete st.overrideUntil; st.lastApplied = null; st.lastTick = 0; st.coldUntil = 0; st.coldPrev = null;
     setHState_(H.id, st);
     log_('Läge: ' + { smart: 'Elpris', manual: 'Manuell', away: 'Borta', off: 'Av' }[mode], user.n);
     return runAutomation_(H.id, user.n);
@@ -995,9 +1002,9 @@ function setMode_(H, p, user) {
 function resume_(H, user) {
   return withLock_(function () {
     const st = hstate_(H.id);
-    st.overrideUntil = 0; st.lastApplied = null;
+    st.remoteSince = 0; delete st.overrideUntil; st.lastApplied = null;
     setHState_(H.id, st);
-    log_('Automatiken återupptagen', user.n);
+    log_('Appen styr igen', user.n);
     return runAutomation_(H.id, user.n);
   });
 }
@@ -1022,10 +1029,8 @@ function manual_(H, p, user) {
     const st = hstate_(H.id);
     st.coldUntil = 0; st.coldPrev = null;
     let extra = '';
-    if (H.mode !== 'manual' && H.overrideHours > 0) {
-      st.overrideUntil = Date.now() + H.overrideHours * 3600 * 1000;
-      extra = ' – automatiken pausad till ' + fmtTime_(st.overrideUntil);
-    }
+    st.remoteSince = 0; delete st.overrideUntil;
+    if (H.mode !== 'manual') { updateHouse_(H.id, { mode: 'manual' }); extra = ' – läge Manuell'; }
     st.lastApplied = lastOf_(sent);
     setHState_(H.id, st);
     log_('Manuellt: ' + describeAc_(sent) + extra, user.n);
@@ -1173,7 +1178,7 @@ function status_(user, p) {
   out.cfg = Object.assign({}, H, g);
   if (!user.a) delete out.cfg.users;
   out.caps = hcaps_(H.id);
-  out.state = { overrideUntil: st.overrideUntil || 0, coldUntil: st.coldUntil > now ? st.coldUntil : 0, coldDir: st.coldDir || 'cold', lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' };
+  out.state = { remoteSince: st.remoteSince || (st.overrideUntil > now ? now : 0), coldUntil: st.coldUntil > now ? st.coldUntil : 0, coldDir: st.coldDir || 'cold', lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' };
   if (out.configured) {
     try { out.pod = getPod_(H.podId, p.fresh ? true : undefined); } catch (e) { out.podErr = cleanErr_(e); }
   }
@@ -1200,7 +1205,7 @@ function status_(user, p) {
 const HOUSE_NUM_ = {
   comfort: [10, 30], boost: [0, 5], lower: [0, 10], minTemp: [8, 30], awayTemp: [8, 30],
   cheapHours: [0, 12], expHours: [0, 12], lowerOnlyAbove: [0, 2000], coldBoost: [0.5, 5], coldHours: [0.5, 8],
-  hotDrop: [0.5, 5], hotHours: [0.5, 8], overrideHours: [0, 24], markup: [0, 300], minChangeMin: [0, 240]
+  hotDrop: [0.5, 5], hotHours: [0.5, 8], markup: [0, 300], minChangeMin: [0, 240]
 };
 
 function saveSettings_(p, user) {
@@ -1246,7 +1251,9 @@ function saveSettings_(p, user) {
     const H = houseFor_(p, user);
     updateHouse_(H.id, c);
     log_('Inställningar sparade', user.n);
-    const st = hstate_(H.id); st.lastTick = 0; setHState_(H.id, st);
+    const st = hstate_(H.id); st.lastTick = 0;
+    if (p.resume) { st.remoteSince = 0; delete st.overrideUntil; st.lastApplied = null; }   // − och + på startsidan
+    setHState_(H.id, st);
     return runAutomation_(H.id, user.n);
   });
 }
@@ -1664,9 +1671,11 @@ function viewHome() {
     (qa && qd === 'hot' ? '' : '<button class="qbtn hot" onclick="quick(\'hot\', true, this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Jag svettas<span>−' + deg(c.hotDrop) + '° i ' + deg(c.hotHours) + ' h</span></button>') +
     '</div>';
 
-  if (st.state.overrideUntil > Date.now() && c.mode !== 'manual' && !(st.state.coldUntil > Date.now())) {
-    h += '<div class="banner">Automatiken är pausad till ' + fmtT(st.state.overrideUntil) + ' efter en manuell ändring.' +
-      '<button class="sec full" onclick="busy(this, call(\'resume\'), \'Automatiken återupptagen\').then(function(){refresh()})">Återuppta nu</button></div>';
+  if (st.state.remoteSince && c.mode !== 'manual' && c.respectExternal && !(st.state.coldUntil > Date.now())) {
+    var mn = { smart: 'Elpris', away: 'Borta', off: 'Av' }[c.mode] || 'Elpris';
+    var rs = st.state.remoteSince, when = dayK(rs) === dayK(Date.now()) ? fmtT(rs) : fmtDT(rs);
+    h += '<div class="banner">Fjärrkontrollen styr sedan ' + when + ' – tryck ' + mn + ' för att återuppta.' +
+      '<button class="sec full" onclick="setMode(\'' + c.mode + '\', this)">' + mn + '</button></div>';
   }
 
   var modes = [['smart', 'Elpris'], ['manual', 'Manuell'], ['away', 'Borta'], ['off', 'Av']];
@@ -1742,7 +1751,7 @@ function stepBase(dir) {
   if (v === S.tdraft) return;
   S.tdraft = v; S.sendMsg = 'Sparas…'; viewHome();
   later(function () {
-    var p = {}; p[S.tdraftKey] = S.tdraft;
+    var p = { resume: true }; p[S.tdraftKey] = S.tdraft;
     call('saveSettings', p).then(function () { return done('Sparat ✓ Pumpen är uppdaterad'); }).catch(failed);
   });
 }
@@ -1974,8 +1983,8 @@ function viewSettings() {
       numField('s_chr', '"Jag fryser": så här länge (timmar)', c.coldHours) +
       numField('s_hd', '"Jag svettas": sänk så här mycket (°C)', c.hotDrop) +
       numField('s_hh', '"Jag svettas": så här länge (timmar)', c.hotHours) +
-      chk('s_re', c.respectExternal, 'Pausa när någon ändrar med fjärrkontrollen (eller Sensibo-appen)') +
-      numField('s_oh', 'Pausa så här länge (timmar)', c.overrideHours, 1) +
+      chk('s_re', c.respectExternal, 'Låt fjärrkontrollen ta över') +
+      '<p class="mut small" style="margin:4px 0 0 32px">Ändrar någon med fjärrkontrollen eller Sensibo-appen gäller det tills någon trycker i appen. Utan kryss ställer appen tillbaka pumpen inom 5 minuter.</p>' +
       numField('s_mc', 'Minsta tid mellan automatiska ändringar (minuter, 0 = ingen)', c.minChangeMin, 15) +
       (a ? '<h2 style="margin-top:18px">' + nm + ' – varningar</h2>' +
         chk('s_aoff', c.alertOffline, 'Mejla om Sensibo är offline (efter 30 min)') +
@@ -2067,7 +2076,7 @@ function saveSettings(btn) {
   var p = {
     area: val('s_area'), vat: $('s_vat').checked, markup: val('s_mk'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
     pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), awayTemp: val('s_away'),
-    coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), overrideHours: val('s_oh'), minChangeMin: val('s_mc'), respectExternal: $('s_re').checked
+    coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), minChangeMin: val('s_mc'), respectExternal: $('s_re').checked
   };
   if ($('s_aoff')) { p.alertOffline = $('s_aoff').checked; p.alertLowTemp = val('s_alt'); }
   busy(btn, call('saveSettings', p), 'Sparat för ' + houseName()).then(function () { refresh(); });

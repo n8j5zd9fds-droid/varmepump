@@ -100,10 +100,12 @@ Borta och pumpen direkt i läget Manuell. Ändringen skickas automatiskt en seku
 (standard 2 h), oavsett elpris. Tryck igen för att förlänga, eller *Avbryt*. När tiden är slut tar
 automatiken över igen; i manuellt läge återställs pumpen till hur den var innan.
 
-Ändrar någon pumpen med fjärrkontrollen eller i Sensibo-appen pausas automatiken i det antal timmar
-du valt (standard 3 h), så att den inte kör över er. Kryssrutan *Pausa när någon ändrar med
-fjärrkontrollen* kan stängas av per hus – till exempel i en stuga som hyrs ut: då ställer automatiken
-tillbaka pumpen vid nästa körning.
+Ändrar någon pumpen med fjärrkontrollen eller i Sensibo-appen **tar den ändringen över**: appen skickar
+inga kommandon till pumpen förrän någon trycker på något i appen – väljer ett läge (t.ex. *Elpris*), trycker
+− eller + på startsidan eller *Jag fryser* / *Jag svettas*. Det finns ingen tidsgräns. Startsidan visar
+*Fjärrkontrollen styr sedan [tid] – tryck Elpris för att återuppta*. Historik och varningar (kallt inne,
+Sensibo offline) fungerar som vanligt under tiden. Kryssrutan *Låt fjärrkontrollen ta över* kan stängas
+av per hus – till exempel i en stuga som hyrs ut: då ställer appen tillbaka pumpen inom 5 minuter.
 
 ## Historik och varningar
 
