@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.5.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -1143,7 +1143,7 @@ function updateForecast_(area, now) {
   const fe = getJson_('fe_' + area, {});
   evaluate_(m, ph, wx, fs, fe);
   if (!calibrate_(m, ph, wx, today)) {
-    setJson_('fc_' + area, { at: now, from: today, p: {}, err: 'Väntar på prishistorik' });
+    setJson_('fc_' + area, { at: now, from: today, p: {}, err: 'Väntar på prishistorik', miss: 1 });
     return;
   }
   const p = {};
@@ -1159,7 +1159,11 @@ function updateForecast_(area, now) {
   setJson_('fm_' + area, m);
   setJson_('fs_' + area, fs);
   setJson_('fe_' + area, fe);
-  setJson_('fc_' + area, { at: now, from: today, p: p, sd: sd, wxAt: wx.at, err: wx.err || '' });
+  // Saknas prishistorik (första timmarna efter installation) räknas det om vid nästa körning i stället för om en timme.
+  let miss = 0; for (let i = 1; i <= FC_SHAPE_DAYS_; i++) if (!ph.d[dayAdd_(today, -i)]) miss++;
+  const old = getJson_('fc_' + area, null);
+  const tries = miss && old && old.from === today ? (old.tries || 0) + 1 : 0;
+  setJson_('fc_' + area, { at: now, from: today, p: p, sd: sd, wxAt: wx.at, err: wx.err || '', miss: miss, tries: tries });
 }
 
 /** Från triggern: uppdatera ett elområde per körning, högst en gång i timmen var. Fel stoppar aldrig automatiken. */
@@ -1169,7 +1173,8 @@ function forecastTick_() {
   houses_().forEach(function (h) { const a = houseCfg_(h.id).area; if (areas.indexOf(a) < 0) areas.push(a); });
   for (let i = 0; i < areas.length; i++) {
     const fc = getJson_('fc_' + areas[i], null);
-    if (fc && now - fc.at < 60 * 60 * 1000 && fc.from === dayKey_(now)) continue;
+    const filling = fc && fc.miss && (fc.tries || 0) < 8;   // fyller på historiken: högst 8 snabba omräkningar per dygn
+    if (fc && now - fc.at < (filling ? 4 * 60 * 1000 : 60 * 60 * 1000) && fc.from === dayKey_(now)) continue;
     try { updateForecast_(areas[i], now); }
     catch (e) { setJson_('fc_' + areas[i], Object.assign(fc || { p: {} }, { at: now, err: cleanErr_(e) })); }
     return;   // ett område per körning
@@ -1203,7 +1208,7 @@ function forecastView_(H, pc, now) {
   });
   const m = getJson_('fm_' + H.area, null);
   return {
-    pts: pts, knownEnd: knownEnd, at: fc ? fc.at : 0, note: fc ? fc.err || '' : 'Gissningen räknas fram inom en timme.',
+    pts: pts, knownEnd: knownEnd, at: fc ? fc.at : 0, note: fc ? fc.err || '' : 'Gissningen räknas fram vid nästa automatiska körning (inom 5 minuter).',
     err: err,
     weeks: weeks.slice(-12).map(function (w) { return [w].concat(fe[w].map(function (x) { return x[1] ? Math.round(x[0] / x[1] * k * 10) / 10 : null; })); }),
     model: m && m.nw >= 5 ? { bt: Math.round(m.bt * k * 10) / 10, bw: Math.round(m.bw * k * 10) / 10, n: m.n, at: m.at } : null
@@ -2397,7 +2402,7 @@ function isoWeek(k) {
 }
 function fcCard(st) {
   var fc = st.fc || { pts: [] }, h = '<div class="card"><h2>7 dygn</h2>';
-  if (!fc.pts.length) return h + '<p class="mut">' + esc(fc.note || 'Gissningen räknas fram inom en timme.') + '</p></div>';
+  if (!fc.pts.length) return h + '<p class="mut">' + esc(fc.note || 'Gissningen räknas fram inom 5 minuter.') + '</p></div>';
   FCV = fc;
   h += '<div class="fctip" id="fctip">Tryck på grafen för pris och tid.</div>' + fcSvg(fc) +
     '<div class="legend"><span><i style="background:var(--acc)"></i>Verkligt pris</span>' +
