@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.4.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -661,6 +661,33 @@ function clampTemp_(caps, mode, t) {
   return best;
 }
 
+/**
+ * Temperatur i läget Elpris: närmaste steg pumpen klarar, men vid värme aldrig under "Aldrig lägre än".
+ * Ligger gränsen mellan två steg väljs steget över gränsen.
+ */
+function smartTemp_(H, caps, t) {
+  if (H.pumpMode === 'cool') return clampTemp_(caps, H.pumpMode, t);
+  const floor = Number(H.minTemp) || 0;
+  t = Math.max(Number(t), floor);
+  const vals = caps[H.pumpMode] && caps[H.pumpMode].t;
+  if (!vals || !vals.length) return Math.max(Math.round(t), Math.ceil(floor));
+  const ok = vals.filter(function (v) { return v >= floor; });
+  if (!ok.length) return Math.max.apply(null, vals);   // gränsen är högre än pumpen klarar
+  let best = ok[0];
+  ok.forEach(function (v) { if (Math.abs(v - t) < Math.abs(best - t)) best = v; });
+  return best;
+}
+
+/** Billig / normal / dyr temperatur för olika grundtemperaturer – exakt det som skickas till pumpen. */
+function smartTable_(H, caps) {
+  const out = {};
+  for (let b = 10; b <= 30; b += 0.5) {
+    const h = Object.assign({}, H, { comfort: b });
+    out[b] = ['c', 'n', 'e'].map(function (k) { return smartTemp_(h, caps, targetFor_(h, k)); });
+  }
+  return out;
+}
+
 function sameState_(a, b) {
   if (!a || !b) return false;
   if (!!a.on !== !!b.on) return false;
@@ -842,7 +869,7 @@ function plan_(H, pc) {
     }
   });
   const caps = hcaps_(H.id);
-  return list.map(function (x, i) { return [x[0], x[1], cls[i], clampTemp_(caps, H.pumpMode, targetFor_(H, cls[i]))]; });
+  return list.map(function (x, i) { return [x[0], x[1], cls[i], smartTemp_(H, caps, targetFor_(H, cls[i]))]; });
 }
 
 /** Planens timme just nu, eller null om pris saknas (eller morgondagens saknas efter kl. 23). */
@@ -882,7 +909,7 @@ function desired_(H, pc, now) {
     const cur = planCur_(H, pc, now);
     const t = cur ? cur[3] : H.comfort;
     return {
-      ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, t) },
+      ac: { on: true, mode: H.pumpMode, targetTemperature: smartTemp_(H, caps, t) },
       why: cur ? CLS_TXT_[cur[2]] : (pc && pricesLate_(pc, now) ? 'Morgondagens elpris saknas – grundtemperatur' : 'Elpris saknas – grundtemperatur')
     };
   }
@@ -1000,7 +1027,7 @@ function coldDesired_(H, pc, st, now) {
   const bt = H.mode === 'smart' && base && base.ac.targetTemperature !== undefined ? base.ac.targetTemperature : H.comfort;
   const t = hot ? Math.min(H.comfort, bt) - H.hotDrop : Math.max(H.comfort, bt) + H.coldBoost;
   return {
-    ac: { on: true, mode: H.pumpMode, targetTemperature: clampTemp_(caps, H.pumpMode, t) },
+    ac: { on: true, mode: H.pumpMode, targetTemperature: H.mode === 'smart' ? smartTemp_(H, caps, t) : clampTemp_(caps, H.pumpMode, t) },
     why: QUICK_TXT_[hot ? 'hot' : 'cold'] + ' (till ' + fmtTime_(st.coldUntil) + ')'
   };
 }
@@ -1231,6 +1258,7 @@ function status_(user, p) {
   out.cfg = Object.assign({}, H, g);
   if (!user.a) delete out.cfg.users;
   out.caps = hcaps_(H.id);
+  out.smartTable = smartTable_(H, out.caps);
   out.state = { remoteSince: st.remoteSince || (st.overrideUntil > now ? now : 0), coldUntil: st.coldUntil > now ? st.coldUntil : 0, coldDir: st.coldDir || 'cold', lastTick: st.lastTick || 0, msg: st.lastTickMsg || '' };
   if (out.configured) {
     try { out.pod = getPod_(H.podId, p.fresh ? true : undefined); } catch (e) { out.podErr = cleanErr_(e); }
@@ -1777,7 +1805,11 @@ function modeControl(st) {
       var heat = c.pumpMode !== 'cool';
       var cheap = heat ? b + c.boost : b - c.boost, dear = heat ? Math.max(c.minTemp, b - c.lower) : b + c.lower;
       // Visa det pumpen faktiskt får: närmaste temperatur som pumpen klarar.
-      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(clampT(st, cheap)) + '° · normal ' + deg(clampT(st, b)) + '° · dyr el ' + deg(clampT(st, dear)) + '°</p>';
+      // Exakt det servern skickar till pumpen för den här grundtemperaturen (gränsen "Aldrig lägre än" ingår).
+      var row = st.smartTable && st.smartTable[String(b)];
+      if (row) { cheap = row[0]; dear = row[2]; } else { cheap = clampT(st, cheap); dear = clampT(st, dear); }
+      var norm = row ? row[1] : clampT(st, b);
+      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(cheap) + '° · normal ' + deg(norm) + '° · dyr el ' + deg(dear) + '°</p>';
     }
     h += '<p id="sendst" class="small" style="margin:6px 0 0;text-align:center;min-height:1.4em;color:var(--acc)">' + esc(S.sendMsg || '') + '</p>';
   } else if (c.mode === 'manual') {
