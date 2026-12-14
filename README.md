@@ -115,7 +115,7 @@ av per hus – till exempel i en stuga som hyrs ut: då ställer appen tillbaka 
 
 ## Prisgissning 7 dygn
 
-Under staplarna visar fliken Elpris en linjegraf för idag och 6 dagar framåt, timme för timme.
+Under staplarna visar fliken Elpris en linjegraf från aktuell timme till och med 6 dagar framåt, timme för timme (timmar som passerat visas inte).
 Verkliga priser är en heldragen linje, gissningen en streckad linje med ett skuggat band för osäkerheten
 (bredare ju längre fram). Ett lodrätt streck visar var kända priser slutar. Tryck på grafen för pris och tid.
 

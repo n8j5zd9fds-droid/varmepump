@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.5.1';
+const APP_VERSION = '2.5.2';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -1198,6 +1198,10 @@ function forecastView_(H, pc, now) {
       dayHours_(d).forEach(function (t) { pts.push([t, show(fc.p[d][hourOf_(t)]), 1, Math.round(sd * 1.28 * k * 10) / 10]); });
     }
   }
+  // Bara framåt: timmar som redan passerat visas inte.
+  const cur = Math.floor(now / HOUR_) * HOUR_;
+  for (let i = pts.length - 1; i >= 0; i--) if (pts[i][0] < cur) pts.splice(i, 1);
+  if (knownEnd && knownEnd <= cur) knownEnd = 0;
   const fe = getJson_('fe_' + H.area, {});
   const weeks = Object.keys(fe).sort();
   const last4 = weeks.slice(-4);
@@ -2401,7 +2405,7 @@ function isoWeek(k) {
   return 1 + Math.round(((d - y0) / 864e5 - 3 + ((y0.getUTCDay() + 6) % 7)) / 7);
 }
 function fcCard(st) {
-  var fc = st.fc || { pts: [] }, h = '<div class="card"><h2>7 dygn</h2>';
+  var fc = st.fc || { pts: [] }, h = '<div class="card"><h2>Kommande 7 dygn</h2>';
   if (!fc.pts.length) return h + '<p class="mut">' + esc(fc.note || 'Gissningen räknas fram inom 5 minuter.') + '</p></div>';
   FCV = fc;
   h += '<div class="fctip" id="fctip">Tryck på grafen för pris och tid.</div>' + fcSvg(fc) +
@@ -2442,14 +2446,19 @@ function fcSvg(fc) {
     s += '<line x1="' + g.L + '" x2="' + (g.W - g.R) + '" y1="' + g.Y(v) + '" y2="' + g.Y(v) + '" stroke="var(--line)" stroke-width="1"/>' +
       '<text x="' + (g.L - 4) + '" y="' + (g.Y(v) + 3.5) + '" text-anchor="end" font-size="10" fill="var(--mut)">' + krs(v) + '</text>';
   }
-  var prev = '';
+  var prev = '', segs = [];
   p.forEach(function (x) {
     var k = dayK(x[0]);
     if (k !== prev) {
       prev = k;
       if (x !== p[0]) s += '<line x1="' + g.X(x[0]) + '" x2="' + g.X(x[0]) + '" y1="' + g.T + '" y2="' + (g.H - g.B) + '" stroke="var(--line)" stroke-width="1"/>';
-      s += '<text x="' + g.X(x[0] + 12 * 3600000) + '" y="' + (g.H - 6) + '" text-anchor="middle" font-size="10" fill="var(--mut)">' + wdName(x[0]) + '</text>';
+      segs.push([x[0], x[0]]);
     }
+    segs[segs.length - 1][1] = x[0] + 3600000;
+  });
+  segs.forEach(function (d, i) {   // dagnamnet mitt i den del av dygnet som syns; för kort bit får inget namn
+    if (d[1] - d[0] < 5 * 3600000) return;
+    s += '<text x="' + g.X((d[0] + d[1]) / 2) + '" y="' + (g.H - 6) + '" text-anchor="middle" font-size="10" fill="var(--mut)">' + (i === 0 && dayK(d[0]) === dayK(Date.now()) ? 'idag' : wdName(d[0])) + '</text>';
   });
   var act = p.filter(function (x) { return !x[2]; }), gu = p.filter(function (x) { return x[2]; });
   var line = function (arr) { return arr.map(function (x, i) { return (i ? 'L' : 'M') + g.X(mid(x)).toFixed(1) + ' ' + g.Y(x[1]).toFixed(1); }).join(' '); };
