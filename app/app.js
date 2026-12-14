@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.4.2';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -206,6 +206,16 @@ function getJson_(k, def) {
 function setJson_(k, v) { props_().setProperty(k, JSON.stringify(v)); }
 
 function cfg_() { return Object.assign({}, DEFAULT_CFG, getJson_('cfg', {})); }
+/**
+ * Bara de gemensamma inställningarna (mejl, repo, gren). Egenskapen cfg innehåller också gamla
+ * enkelhus-värden (grundtemperatur, läge, pump …) som sparas för att en återställning till 2.0.x
+ * ska fungera – de får aldrig blandas in i ett hus.
+ */
+function globalCfg_() {
+  const c = cfg_(), out = {};
+  Object.keys(DEFAULT_CFG).forEach(function (k) { out[k] = c[k]; });
+  return out;
+}
 
 function updateCfg_(changes) {
   const c = Object.assign(getJson_('cfg', {}), changes);
@@ -1228,7 +1238,7 @@ function testMail_() {
 
 function status_(user, p) {
   p = p || {};
-  const g = cfg_();
+  const g = globalCfg_();
   const now = Date.now();
   const vis = visibleHouses_(user);
   const out = {
@@ -1255,7 +1265,7 @@ function status_(user, p) {
   const st = hstate_(H.id);
   out.house = H.id;
   out.configured = isConfigured_(H);
-  out.cfg = Object.assign({}, H, g);
+  out.cfg = Object.assign({}, g, H);   // husets värden gäller alltid
   if (!user.a) delete out.cfg.users;
   out.caps = hcaps_(H.id);
   out.smartTable = smartTable_(H, out.caps);
@@ -1839,10 +1849,19 @@ function stepBase(dir) {
   var v = Math.min(30, Math.max(10, S.tdraft + dir));
   if (v === S.tdraft) return;
   S.tdraft = v; S.sendMsg = 'Sparas…'; viewHome();
-  later(function () {
-    var p = { resume: true }; p[S.tdraftKey] = S.tdraft;
-    call('saveSettings', p).then(function () { return done('Sparat ✓ Pumpen är uppdaterad'); }).catch(failed);
-  });
+  later(sendBase);
+}
+/* Skickar grundtemperaturen. Bara ett anrop i taget: trycker man igen medan det sparas skickas
+   det senaste värdet direkt efteråt, så att sista trycket alltid vinner och värdet inte hoppar tillbaka. */
+function sendBase() {
+  if (S.baseBusy) { S.baseAgain = true; return; }
+  S.baseBusy = true; S.baseAgain = false;
+  var p = { resume: true, house: S.house }; p[S.tdraftKey] = S.tdraft;
+  call('saveSettings', p).then(function () {
+    S.baseBusy = false;
+    if (S.baseAgain || S.sendT && S.tdraft !== p[S.tdraftKey]) { if (S.baseAgain) sendBase(); return; }
+    return done('Sparat ✓ Pumpen är uppdaterad');
+  }).catch(function (e) { S.baseBusy = false; S.baseAgain = false; failed(e); });
 }
 
 function quick(dir, on, btn) {
