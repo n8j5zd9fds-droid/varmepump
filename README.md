@@ -74,7 +74,7 @@ kontrollera elområdet under Inställningar. Tibber-token och Tibber-hem raderas
 Per hus väljer du **elområde** (SE1–SE4), om priset ska visas **inkl. moms** och ditt **påslag** i öre/kWh
 (läggs på spotpriset före moms). Visat pris = (spotpris + påslag) × 1,25 med moms.
 
-Under varje planperiod (se nedan) markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
+Varje **kalenderdygn (00–24)** markeras de *N* billigaste timmarna som **billiga** (temperaturen höjs, värme lagras i huset)
 och de *M* dyraste som **dyra** (temperaturen sänks, aldrig under din minimigräns).
 Övrig tid gäller grundtemperaturen. Styrningen sker per **hel timme**: när elprisetjustnu.se har
 kvartspriser räknas timpriset som snittet av timmens fyra kvartar, och både Elpris-grafen och historiken
@@ -92,8 +92,9 @@ Saknas morgondagens priser kl. 16 visar startsidan *Morgondagens priser är för
 du ett mejl och pumpen går på **grundtemperaturen** tills priserna finns (appen fortsätter efter midnatt att
 försöka hämta dagens priser var 15:e minut). Svarar sidan inte används de priser som redan är sparade.
 
-Billiga och dyra timmar planeras för perioden **kl. 13 till kl. 13 nästa dag**, så eftermiddagen, kvällen
-och natten jämförs med varandra när morgondagens priser finns. När du öppnar appen visas senaste
+Billiga och dyra timmar väljs för varje kalenderdygn för sig och **bara efter verkliga priser**.
+Fliken Elpris visar staplar för *Idag* och *Imorgon* (från 13:30, när priserna finns) i exakt de färger
+pumpen styrs efter. När du öppnar appen visas senaste
 avläsningen (högst 5 minuter gammal) utan nya anrop; *Uppdatera* hämtar ett färskt värde.
 
 Lägen: **Elpris** (automatik), **Manuell** (du styr pumpen själv), **Borta** (fast låg temperatur), **Av**.
@@ -111,6 +112,20 @@ inga kommandon till pumpen förrän någon trycker på något i appen – välje
 *Fjärrkontrollen styr sedan [tid] – tryck Elpris för att återuppta*. Historik och varningar (kallt inne,
 Sensibo offline) fungerar som vanligt under tiden. Kryssrutan *Låt fjärrkontrollen ta över* kan stängas
 av per hus – till exempel i en stuga som hyrs ut: då ställer appen tillbaka pumpen inom 5 minuter.
+
+## Prisgissning 7 dygn
+
+Under staplarna visar fliken Elpris en linjegraf för idag och 6 dagar framåt, timme för timme.
+Verkliga priser är en heldragen linje, gissningen en streckad linje med ett skuggat band för osäkerheten
+(bredare ju längre fram). Ett lodrätt streck visar var kända priser slutar. Tryck på grafen för pris och tid.
+
+Gissningen bygger på dygnsformen (snittpris per timme senaste 14 dagarna, vardag och helg för sig) och
+nivån justeras med vind- och temperaturprognos från **Open-Meteo** (gratis, ingen nyckel) för
+elområdets region. Den räknas om en gång i timmen. Efter varje dygn med verkligt pris jämförs gissningen
+med utfallet: modellen räknar om hur mycket vind och temperatur påverkar priset, rättar systematiska fel
+(per timme på dygnet och per temperatur) och väger nya dygn tyngre än gamla så den följer årstiden.
+Under grafen visas genomsnittligt fel för 1–2, 3–4 och 5–6 dagar fram och en kurva vecka för vecka.
+Felsiffrorna dyker upp efter några dygn. **Gissningen styr aldrig pumpen.**
 
 ## Historik och varningar
 
@@ -151,7 +166,8 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 ## Kvoter och data
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
-elprisetjustnu.se per elområde och dygn: cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
+elprisetjustnu.se per elområde och dygn, och högst ett anrop i timmen till Open-Meteo per elområde (de första
+dygnen hämtas även äldre priser för gissningen): cirka 650 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.
 Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.
