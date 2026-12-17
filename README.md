@@ -171,8 +171,8 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 ## Kvoter och data
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
-elprisetjustnu.se per elområde och dygn, och högst ett anrop i timmen till Open-Meteo per elområde (de första
-dygnen hämtas även äldre priser för gissningen): cirka 650 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
+elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (bara 2 dygn bakåt, äldre väder sparas; nekas anropet används sparat väder och nytt försök görs efter en timme) (de första
+dygnen hämtas även äldre priser för gissningen): cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.
 Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.

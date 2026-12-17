@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.6.1';
+const APP_VERSION = '2.6.2';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -1007,18 +1007,32 @@ function syncPriceHist_(area, now) {
   return ph;
 }
 
-/** Väder (dygnsmedel) för 28 dygn bakåt och 7 framåt. Vid fel används senast hämtade. */
+/**
+ * Väder (dygnsmedel) för 28 dygn bakåt och 7 framåt. Vid fel används senast hämtade.
+ * Snålt mot Open-Meteo (som räknar långa perioder som flera anrop och delar gräns per serveradress):
+ * hämtas var 3:e timme, bara 2 dygn bakåt när historiken redan finns sparad, och efter ett nekat
+ * anrop väntar appen minst en timme. Vid "för många anrop" (429) görs ett nytt försök efter några sekunder.
+ */
+const WX_EVERY_MS_ = 3 * 60 * 60 * 1000;
+const WX_RETRY_MS_ = 60 * 60 * 1000;
 function weather_(area, now) {
   const old = getJson_('wx_' + area, null);
-  if (old && now - old.at < 55 * 60 * 1000) return old;
+  if (old && now - old.at < WX_EVERY_MS_ - 5 * 60 * 1000) return old;
+  if (old && old.failAt && now - old.failAt < WX_RETRY_MS_ - 5 * 60 * 1000) return old;
+  const today = dayKey_(now);
+  let have = 0;
+  if (old && old.d) for (let i = 1; i <= FC_HIST_DAYS_; i++) if (old.d[dayAdd_(today, -i)]) have++;
+  const past = old && have >= FC_HIST_DAYS_ - 2 ? 2 : FC_HIST_DAYS_;
   const pts = FC_POINTS_[area] || FC_POINTS_.SE3;
   const url = WEATHER_URL_ + '?latitude=' + pts.map(function (p) { return p[0]; }).join(',') +
     '&longitude=' + pts.map(function (p) { return p[1]; }).join(',') +
-    '&hourly=temperature_2m,wind_speed_10m,wind_speed_80m&wind_speed_unit=ms&past_days=' + FC_HIST_DAYS_ +
+    '&hourly=temperature_2m,wind_speed_10m,wind_speed_80m&wind_speed_unit=ms&past_days=' + past +
     '&forecast_days=8&timezone=Europe%2FStockholm';
   try {
-    const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
-    if (r.getResponseCode() !== 200) throw new Error('Open-Meteo svarade ' + r.getResponseCode());
+    const get = function () { return UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } }); };
+    let r = get();
+    if (r.getResponseCode() === 429 || r.getResponseCode() >= 500) { Utilities.sleep(4000); r = get(); }
+    if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo är tillfälligt överbelastat' : 'Open-Meteo svarade ' + r.getResponseCode());
     let j = JSON.parse(r.getContentText());
     if (!Array.isArray(j)) j = [j];
     const acc = {};
@@ -1038,12 +1052,19 @@ function weather_(area, now) {
       if (acc[k][2] >= 12 * j.length) d[k] = [Math.round(acc[k][0] / acc[k][2] * 10) / 10, Math.round(acc[k][1] / acc[k][2] * 10) / 10];
     });
     if (!Object.keys(d).length) throw new Error('Open-Meteo gav inga värden');
-    const wx = { at: now, d: d };
+    // Slå ihop med sparad historik (nya värden vinner), behåll 28 dygn bakåt.
+    const keep = dayAdd_(today, -FC_HIST_DAYS_);
+    const all = {};
+    if (old && old.d) Object.keys(old.d).forEach(function (k) { if (k >= keep && k < today) all[k] = old.d[k]; });
+    Object.keys(d).forEach(function (k) { if (k >= keep) all[k] = d[k]; });
+    const wx = { at: now, d: all };
     setJson_('wx_' + area, wx);
     return wx;
   } catch (e) {
-    if (old) { old.err = cleanErr_(e); return old; }
-    return { at: 0, d: {}, err: cleanErr_(e) };
+    const err = cleanErr_(e);
+    if (old) { old.failAt = now; old.err = err; setJson_('wx_' + area, old); return old; }
+    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err });
+    return { at: 0, d: {}, err: err };
   }
 }
 
@@ -1216,7 +1237,9 @@ function updateForecast_(area, now) {
   let miss = 0; for (let i = 1; i <= FC_HIST_DAYS_; i++) if (!ph.d[dayAdd_(today, -i)]) miss++;
   const old = getJson_('fc_' + area, null);
   const tries = miss && old && old.from === today ? (old.tries || 0) + 1 : 0;
-  setJson_('fc_' + area, { at: now, from: today, p: p, sd: sd, wxAt: wx.at, err: wx.err || '', miss: miss, tries: tries });
+  const wxOld = wx.err && (!wx.at || now - wx.at > 6 * 60 * 60 * 1000);   // ett enstaka nekat anrop syns inte
+  const wxNote = !wxOld ? '' : wx.at ? wx.err + ' – väder från ' + fmtWhen_(wx.at) + ' används.' : wx.err;
+  setJson_('fc_' + area, { at: now, from: today, p: p, sd: sd, wxAt: wx.at, err: wxNote, miss: miss, tries: tries });
 }
 
 /** Från triggern: uppdatera ett elområde per körning, högst en gång i timmen var. Fel stoppar aldrig automatiken. */
