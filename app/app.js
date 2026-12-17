@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.6.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -916,7 +916,7 @@ const FC_POINTS_ = {   // orter som väder hämtas för (medelvärde), per elomr
   SE4: [[55.60, 13.00], [56.66, 16.36]]
 };
 const FC_HIST_DAYS_ = 28;   // sparad prishistorik
-const FC_SHAPE_DAYS_ = 14;  // dygnsform räknas på 14 dygn
+const FC_SHAPE_DAYS_ = 14;  // dygnsform för vardagar räknas på 14 dygn (helg och röda dagar: 28)
 const FC_DAYS_ = 7;         // idag + 6
 const FC_HALF_SHAPE_ = 5;   // halveringstid (dygn) för dygnsformen
 const FC_HALF_LEVEL_ = 8;   // halveringstid (dygn) för nivå, vind och temperatur
@@ -932,6 +932,27 @@ function dayDiff_(a, b) {   // b − a i dygn
 }
 function weekday_(k) { return new Date(Date.UTC(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10))).getUTCDay(); }   // 0 = söndag
 function isWeekend_(k) { const w = weekday_(k); return w === 0 || w === 6; }
+/** Påskdagen (gregoriansk, Meeus/Jones/Butcher) som 'yyyy-MM-dd'. */
+function easter_(y) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const mo = Math.floor((h + l - 7 * m + 114) / 31), da = ((h + l - 7 * m + 114) % 31) + 1;
+  return y + '-' + String(mo).padStart(2, '0') + '-' + String(da).padStart(2, '0');
+}
+/** Svenska röda dagar samt julafton, midsommarafton och nyårsafton (låg förbrukning som en söndag). */
+function holiday_(k) {
+  const md = k.slice(5), y = +k.slice(0, 4), w = weekday_(k);
+  if (['01-01', '01-06', '05-01', '06-06', '12-24', '12-25', '12-26', '12-31'].indexOf(md) >= 0) return true;
+  const e = easter_(y), de = dayDiff_(e, k);
+  if (de === -2 || de === 0 || de === 1 || de === 39 || de === 49) return true;   // långfredag, påsk, annandag, Kr. himmelsfärd, pingst
+  if (md >= '06-19' && md <= '06-25' && w === 5) return true;   // midsommarafton
+  if (md >= '06-20' && md <= '06-26' && w === 6) return true;   // midsommardagen
+  if (md >= '10-31' && md <= '11-06' && w === 6) return true;   // alla helgons dag
+  return false;
+}
+/** Helg eller röd dag: egen dygnsform och egen nivå i gissningen. */
+function offDay_(k) { return isWeekend_(k) || holiday_(k); }
 function weekKey_(k) { return dayAdd_(k, -((weekday_(k) + 6) % 7)); }
 function tBucket_(t) { let b = 0; while (b < FC_T_BUCKETS_.length && t >= FC_T_BUCKETS_[b]) b++; return b; }
 
@@ -973,7 +994,7 @@ function syncPriceHist_(area, now) {
     if (l.length >= 23) ph.d[k] = to24_(l);
   });
   let fetched = 0;
-  for (let i = 1; i <= FC_SHAPE_DAYS_ && fetched < 3; i++) {
+  for (let i = 1; i <= FC_HIST_DAYS_ && fetched < 3; i++) {
     const k = dayAdd_(today, -i);
     if (ph.d[k]) continue;
     fetched++;
@@ -1041,37 +1062,52 @@ function calibrate_(m, ph, wx, today) {
   days.forEach(function (k) {
     const p = ph.d[k], age = dayDiff_(k, today);
     const y = p.reduce(function (a, b) { return a + b; }, 0) / 24;
-    rows.push({ k: k, y: y, w: Math.pow(0.5, Math.max(0, age) / FC_HALF_LEVEL_), x: wx.d[k] });
+    rows.push({ k: k, y0: y, y: y, off: offDay_(k), w: Math.pow(0.5, Math.max(0, age) / FC_HALF_LEVEL_), x: wx.d[k] });
   });
   if (!rows.length) return null;
-  let sw = 0, sy = 0;
-  rows.forEach(function (r) { sw += r.w; sy += r.w * r.y; });
-  m.ym = sy / sw;
+  // Nivå, temperatur och vind räknas för en vardag; helg/röd dag får en egen inlärd nivåskillnad (bo).
+  // Några varv: anpassa, räkna skillnaden helg − vardag i det som blir kvar, anpassa igen.
+  m.bo = 0;
   const wr = rows.filter(function (r) { return r.x; });
-  m.bt = 0; m.bw = 0; m.Tm = 0; m.Wm = 0;
-  if (wr.length >= 5) {
-    let s = 0, st = 0, sW = 0, sY = 0;
-    wr.forEach(function (r) { s += r.w; st += r.w * r.x[0]; sW += r.w * r.x[1]; sY += r.w * r.y; });
-    const Tm = st / s, Wm = sW / s, Ym = sY / s;
-    let Stt = 0, Sww = 0, Stw = 0, Sty = 0, Swy = 0;
-    wr.forEach(function (r) {
-      const t = r.x[0] - Tm, w = r.x[1] - Wm, y = r.y - Ym;
-      Stt += r.w * t * t; Sww += r.w * w * w; Stw += r.w * t * w; Sty += r.w * t * y; Swy += r.w * w * y;
-    });
-    // Ridge: lite dämpning så att få dygn inte ger orimliga samband.
-    const a = Stt * 1.15 + s * 0.5, d = Sww * 1.15 + s * 0.5, det = a * d - Stw * Stw;
-    if (det > 0) {
-      m.bt = Math.max(-25, Math.min(8, (d * Sty - Stw * Swy) / det));
-      m.bw = Math.max(-20, Math.min(5, (a * Swy - Stw * Sty) / det));
+  for (let it = 0; it < 3; it++) {
+    rows.forEach(function (r) { r.y = r.y0 - (r.off ? m.bo : 0); });
+    let sw = 0, sy = 0;
+    rows.forEach(function (r) { sw += r.w; sy += r.w * r.y; });
+    m.ym = sy / sw;
+    m.bt = 0; m.bw = 0; m.Tm = 0; m.Wm = 0;
+    if (wr.length >= 5) {
+      let s = 0, st = 0, sW = 0, sY = 0;
+      wr.forEach(function (r) { s += r.w; st += r.w * r.x[0]; sW += r.w * r.x[1]; sY += r.w * r.y; });
+      const Tm = st / s, Wm = sW / s, Ym = sY / s;
+      let Stt = 0, Sww = 0, Stw = 0, Sty = 0, Swy = 0;
+      wr.forEach(function (r) {
+        const t = r.x[0] - Tm, w = r.x[1] - Wm, y = r.y - Ym;
+        Stt += r.w * t * t; Sww += r.w * w * w; Stw += r.w * t * w; Sty += r.w * t * y; Swy += r.w * w * y;
+      });
+      // Ridge: lite dämpning så att få dygn inte ger orimliga samband.
+      const a = Stt * 1.15 + s * 0.5, d = Sww * 1.15 + s * 0.5, det = a * d - Stw * Stw;
+      if (det > 0) {
+        m.bt = Math.max(-25, Math.min(8, (d * Sty - Stw * Swy) / det));
+        m.bw = Math.max(-20, Math.min(5, (a * Swy - Stw * Sty) / det));
+      }
+      m.Tm = Tm; m.Wm = Wm; m.ym = Ym;
     }
-    m.Tm = Tm; m.Wm = Wm; m.ym = Ym;
+    // Kvarvarande fel för helg/röda dagar jämfört med vardagar. Få dygn → dras mot 0 (pseudovikt 1).
+    let so = 0, wo = 0, sv = 0, wv = 0;
+    rows.forEach(function (r) {
+      const pred = m.ym + (wr.length >= 5 && r.x ? m.bt * (r.x[0] - m.Tm) + m.bw * (r.x[1] - m.Wm) : 0);
+      const res = r.y0 - pred;
+      if (r.off) { so += r.w * res; wo += r.w; } else { sv += r.w * res; wv += r.w; }
+    });
+    m.bo = Math.max(-60, Math.min(15, so / (wo + 1) - sv / (wv + 1)));
   }
+  m.bo = Math.round(m.bo * 10) / 10;
   // Dygnsform: avvikelse från dygnets snitt per timme, vardag och helg för sig.
   m.shape = {};
   [false, true].forEach(function (we) {
     const acc = [], ws = [];
     for (let h = 0; h < 24; h++) { acc[h] = 0; ws[h] = 0; }
-    days.filter(function (k) { return isWeekend_(k) === we && dayDiff_(k, today) <= FC_SHAPE_DAYS_; }).forEach(function (k) {
+    days.filter(function (k) { return offDay_(k) === we && dayDiff_(k, today) <= (we ? FC_HIST_DAYS_ : FC_SHAPE_DAYS_); }).forEach(function (k) {
       const p = ph.d[k], mean = p.reduce(function (a, b) { return a + b; }, 0) / 24;
       const w = Math.pow(0.5, Math.max(0, dayDiff_(k, today)) / FC_HALF_SHAPE_);
       p.forEach(function (v, h) { acc[h] += w * (v - mean); ws[h] += w; });
@@ -1089,7 +1125,9 @@ function predictDay_(m, wx, k) {
   const x = wx.d[k];
   let lvl = m.ym;
   if (x && m.nw >= 5) lvl += m.bt * (x[0] - m.Tm) + m.bw * (x[1] - m.Wm);
-  const shape = (isWeekend_(k) ? m.shape.we : m.shape.wd) || [];
+  const off = offDay_(k);
+  if (off) lvl += m.bo || 0;
+  const shape = (off ? m.shape.we : m.shape.wd) || [];
   const tb = x ? m.bT[tBucket_(x[0])] || 0 : 0;
   const out = [];
   for (let h = 0; h < 24; h++) out.push(Math.round((lvl + (shape[h] || 0) + (m.bh[h] || 0) + tb) * 10) / 10);
@@ -1175,7 +1213,7 @@ function updateForecast_(area, now) {
   setJson_('fs_' + area, fs);
   setJson_('fe_' + area, fe);
   // Saknas prishistorik (första timmarna efter installation) räknas det om vid nästa körning i stället för om en timme.
-  let miss = 0; for (let i = 1; i <= FC_SHAPE_DAYS_; i++) if (!ph.d[dayAdd_(today, -i)]) miss++;
+  let miss = 0; for (let i = 1; i <= FC_HIST_DAYS_; i++) if (!ph.d[dayAdd_(today, -i)]) miss++;
   const old = getJson_('fc_' + area, null);
   const tries = miss && old && old.from === today ? (old.tries || 0) + 1 : 0;
   setJson_('fc_' + area, { at: now, from: today, p: p, sd: sd, wxAt: wx.at, err: wx.err || '', miss: miss, tries: tries });
@@ -1188,7 +1226,7 @@ function forecastTick_() {
   houses_().forEach(function (h) { const a = houseCfg_(h.id).area; if (areas.indexOf(a) < 0) areas.push(a); });
   for (let i = 0; i < areas.length; i++) {
     const fc = getJson_('fc_' + areas[i], null);
-    const filling = fc && fc.miss && (fc.tries || 0) < 8;   // fyller på historiken: högst 8 snabba omräkningar per dygn
+    const filling = fc && fc.miss && (fc.tries || 0) < 12;   // fyller på historiken: högst 12 snabba omräkningar per dygn
     if (fc && now - fc.at < (filling ? 4 * 60 * 1000 : 60 * 60 * 1000) && fc.from === dayKey_(now)) continue;
     try { updateForecast_(areas[i], now); }
     catch (e) { setJson_('fc_' + areas[i], Object.assign(fc || { p: {} }, { at: now, err: cleanErr_(e) })); }
@@ -1230,7 +1268,7 @@ function forecastView_(H, pc, now) {
     pts: pts, knownEnd: knownEnd, at: fc ? fc.at : 0, note: fc ? fc.err || '' : 'Gissningen räknas fram vid nästa automatiska körning (inom 5 minuter).',
     err: err,
     weeks: weeks.slice(-12).map(function (w) { return [w].concat(fe[w].map(function (x) { return x[1] ? Math.round(x[0] / x[1] * k * 10) / 10 : null; })); }),
-    model: m && m.nw >= 5 ? { bt: Math.round(m.bt * k * 10) / 10, bw: Math.round(m.bw * k * 10) / 10, n: m.n, at: m.at } : null
+    model: m && m.nw >= 5 ? { bt: Math.round(m.bt * k * 10) / 10, bw: Math.round(m.bw * k * 10) / 10, bo: Math.round((m.bo || 0) * k * 10) / 10, n: m.n, at: m.at } : null
   };
 }
 
@@ -2449,9 +2487,11 @@ function fcCard(st) {
   if (fc.model) {
     var ore = function (v) { return String(Math.round(Math.abs(v) * 10) / 10).replace('.', ','); };
     h += '<p class="mut small">Inlärt just nu: 1 m/s mer vind ≈ ' + (fc.model.bw <= 0 ? '−' : '+') + ore(fc.model.bw) + ' öre/kWh och 1° kallare ≈ ' +
-      (fc.model.bt <= 0 ? '+' : '−') + ore(fc.model.bt) + ' öre/kWh i dygnets snitt (räknat på ' + fc.model.n + ' dygn, nyare dygn väger tyngre).</p>';
+      (fc.model.bt <= 0 ? '+' : '−') + ore(fc.model.bt) + ' öre/kWh i dygnets snitt' +
+      (fc.model.bo ? ', helg och röda dagar ≈ ' + (fc.model.bo < 0 ? '−' : '+') + ore(fc.model.bo) + ' öre/kWh mot vardag' : '') +
+      ' (räknat på ' + fc.model.n + ' dygn, nyare dygn väger tyngre).</p>';
   }
-  h += '<p class="mut small">Gissningen bygger på dygnsformen senaste 14 dagarna (vardag/helg) och väderprognos från Open-Meteo, och räknas om varje timme' +
+  h += '<p class="mut small">Gissningen bygger på dygnsformen för vardagar (senaste 14 dagarna) och för helger och röda dagar (senaste 28 dagarna) och väderprognos från Open-Meteo, och räknas om varje timme' +
     (fc.at ? ' (senast ' + fmtT(fc.at) + ')' : '') + '. Den styr aldrig pumpen.' + (fc.note ? ' ' + esc(fc.note) : '') + '</p>';
   return h + '</div>';
 }

@@ -122,7 +122,9 @@ Under staplarna visar fliken Elpris en linjegraf från aktuell timme till och me
 Verkliga priser är en heldragen linje, gissningen en streckad linje med ett skuggat band för osäkerheten
 (bredare ju längre fram). Ett lodrätt streck visar var kända priser slutar. Tryck på grafen för pris och tid.
 
-Gissningen bygger på dygnsformen (snittpris per timme senaste 14 dagarna, vardag och helg för sig) och
+Gissningen bygger på dygnsformen (snittpris per timme: vardagar senaste 14 dagarna, helger och röda dagar
+senaste 28 dagarna) och en inlärd nivåskillnad mellan helg/röd dag och vardag. Röda dagar (påsk, Kristi
+himmelsfärd, midsommar m.fl. räknas ut för varje år) samt julafton, midsommarafton och nyårsafton räknas som helg. Därtill
 nivån justeras med vind- och temperaturprognos från **Open-Meteo** (gratis, ingen nyckel) för
 elområdets region. Den räknas om en gång i timmen. Efter varje dygn med verkligt pris jämförs gissningen
 med utfallet: modellen räknar om hur mycket vind och temperatur påverkar priset, rättar systematiska fel
