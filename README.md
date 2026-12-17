@@ -82,6 +82,9 @@ visar timpriser. Börvärdet ändras alltså bara vid timskifte, och automatiken
 **60 minuter** mellan två automatiska ändringar (*Minsta tid mellan automatiska ändringar*, per hus, 0 = av).
 Det du själv gör i appen (läge, − och +, Jag fryser) skickas direkt. Temperaturerna som visas
 (billig el / normal / dyr el) är de som faktiskt skickas, avrundade till de steg pumpen klarar.
+Per hus väljer du *När pumpen inte klarar den beräknade temperaturen*: **Närmast högre** (bekvämt, standard)
+eller **Närmast lägre** (sparar mest; vid kyla tvärtom). *Aldrig lägre än* gäller alltid som golv. Har
+värdet avrundats visar startsidan det, t.ex. *dyr el 10° (pumpen klarar inte 11°)*.
 Automatiken läser av rumstemperaturen och pumpen var 5:e minut och skickar bara kommandon när något behöver ändras.
 
 Elpriset hämtas från elprisetjustnu.se (kvartspriser blir timpriser). Morgondagens priser hämtas

@@ -1,6 +1,6 @@
 {
-  "version": "2.5.2",
-  "sha256": "c5a0c79c08f47721ed9a5e3d39512e7b6a24bae79233482a561d970664d81020",
-  "bytes": 154954,
+  "version": "2.6.0",
+  "sha256": "ea260c2f3565aacafa4bc498825064c2efeeec6679b5934871d3d17dc63ad839",
+  "bytes": 157442,
   "file": "app/app.js"
 }

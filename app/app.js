@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.5.2';
+const APP_VERSION = '2.6.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -39,6 +39,7 @@ const HOUSE_DEFAULTS_ = {
   boost: 1,                // höjning vid billigt elpris
   lower: 2,                // sänkning vid dyrt elpris
   minTemp: 17,             // aldrig lägre än detta vid dyrt (värme)
+  roundDir: 'comfort',     // pumpen klarar inte exakt temperatur: comfort = närmast högre (värme), save = närmast lägre (värme)
   awayTemp: 16,            // borta-läge
   cheapHours: 4,           // antal billigaste timmar per dygn
   expHours: 4,             // antal dyraste timmar per dygn
@@ -674,20 +675,32 @@ function clampTemp_(caps, mode, t) {
 }
 
 /**
- * Temperatur i läget Elpris: närmaste steg pumpen klarar, men vid värme aldrig under "Aldrig lägre än".
- * Ligger gränsen mellan två steg väljs steget över gränsen.
+ * Temperatur i läget Elpris: klarar pumpen inte exakt temperatur väljs steget enligt husets inställning
+ * – "Närmast högre" (bekvämt) eller "Närmast lägre" (sparar mest; vid kyla tvärtom).
+ * Vid värme aldrig under "Aldrig lägre än". dir 'near' = närmaste steg (används av Jag fryser/svettas).
  */
-function smartTemp_(H, caps, t) {
-  if (H.pumpMode === 'cool') return clampTemp_(caps, H.pumpMode, t);
-  const floor = Number(H.minTemp) || 0;
+function smartTemp_(H, caps, t, dir) {
+  const heat = H.pumpMode !== 'cool';
+  const floor = heat ? Number(H.minTemp) || 0 : -Infinity;
   t = Math.max(Number(t), floor);
+  if (!isFinite(t)) t = Number(H.comfort) || 21;
+  const save = (dir || (H.roundDir === 'save' ? 'save' : 'comfort')) === 'save';
+  const up = dir === 'near' ? null : (heat ? !save : save);   // true = uppåt, false = nedåt
   const vals = caps[H.pumpMode] && caps[H.pumpMode].t;
-  if (!vals || !vals.length) return Math.max(Math.round(t), Math.ceil(floor));
+  const pick = function (list) {
+    if (up === null) { let b = list[0]; list.forEach(function (v) { if (Math.abs(v - t) < Math.abs(b - t)) b = v; }); return b; }
+    if (list.indexOf(t) >= 0) return t;
+    const above = list.filter(function (v) { return v > t; }), below = list.filter(function (v) { return v < t; });
+    if (up) return above.length ? Math.min.apply(null, above) : Math.max.apply(null, below);
+    return below.length ? Math.max.apply(null, below) : Math.min.apply(null, above);
+  };
+  if (!vals || !vals.length) {
+    const r = up === null ? Math.round(t) : up ? Math.ceil(t) : Math.floor(t);
+    return heat ? Math.max(r, Math.ceil(floor)) : r;
+  }
   const ok = vals.filter(function (v) { return v >= floor; });
   if (!ok.length) return Math.max.apply(null, vals);   // gränsen är högre än pumpen klarar
-  let best = ok[0];
-  ok.forEach(function (v) { if (Math.abs(v - t) < Math.abs(best - t)) best = v; });
-  return best;
+  return pick(ok);
 }
 
 /** Billig / normal / dyr temperatur för olika grundtemperaturer – exakt det som skickas till pumpen. */
@@ -695,7 +708,9 @@ function smartTable_(H, caps) {
   const out = {};
   for (let b = 10; b <= 30; b += 0.5) {
     const h = Object.assign({}, H, { comfort: b });
-    out[b] = ['c', 'n', 'e'].map(function (k) { return smartTemp_(h, caps, targetFor_(h, k)); });
+    // [billig, normal, dyr] som skickas, följt av [billig, normal, dyr] som räknades fram (före avrundning till pumpens steg).
+    const want = ['c', 'n', 'e'].map(function (k) { return Math.round(targetFor_(h, k) * 2) / 2; });
+    out[b] = want.map(function (t) { return smartTemp_(h, caps, t); }).concat(want);
   }
   return out;
 }
@@ -1248,9 +1263,11 @@ function desired_(H, pc, now) {
   }
   if (H.mode === 'smart') {
     const cur = planCur_(H, pc, now);
-    const t = cur ? cur[3] : H.comfort;
+    const t = cur ? targetFor_(H, cur[2]) : H.comfort;
+    const sent = smartTemp_(H, caps, t);
     return {
-      ac: { on: true, mode: H.pumpMode, targetTemperature: smartTemp_(H, caps, t) },
+      want: Math.round(t * 2) / 2 !== sent ? Math.round(t * 2) / 2 : undefined,
+      ac: { on: true, mode: H.pumpMode, targetTemperature: sent },
       why: cur ? CLS_TXT_[cur[2]] : (pc && pricesLate_(pc, now) ? 'Morgondagens elpris saknas – grundtemperatur' : 'Elpris saknas – grundtemperatur')
     };
   }
@@ -1368,7 +1385,7 @@ function coldDesired_(H, pc, st, now) {
   const bt = H.mode === 'smart' && base && base.ac.targetTemperature !== undefined ? base.ac.targetTemperature : H.comfort;
   const t = hot ? Math.min(H.comfort, bt) - H.hotDrop : Math.max(H.comfort, bt) + H.coldBoost;
   return {
-    ac: { on: true, mode: H.pumpMode, targetTemperature: H.mode === 'smart' ? smartTemp_(H, caps, t) : clampTemp_(caps, H.pumpMode, t) },
+    ac: { on: true, mode: H.pumpMode, targetTemperature: H.mode === 'smart' ? smartTemp_(H, caps, t, 'near') : clampTemp_(caps, H.pumpMode, t) },
     why: QUICK_TXT_[hot ? 'hot' : 'cold'] + ' (till ' + fmtTime_(st.coldUntil) + ')'
   };
 }
@@ -1624,7 +1641,7 @@ function status_(user, p) {
     out.priceLate = 'Morgondagens priser är försenade. Appen försöker var 15:e minut till kl. 23.';
   }
   const d = !out.configured ? null : (st.coldUntil > now ? coldDesired_(H, pc, st, now) : desired_(H, pc, now));
-  if (d) out.desired = { text: describeAc_(d.ac), why: d.why };
+  if (d) out.desired = { text: describeAc_(d.ac), why: d.why, want: d.want };
   return out;
 }
 
@@ -1666,6 +1683,10 @@ function saveSettings_(p, user) {
     if (p.area !== undefined) {
       if (AREAS_.indexOf(String(p.area)) < 0) throw new Error('Välj elområde SE1–SE4');
       c.area = String(p.area);
+    }
+    if (p.roundDir !== undefined) {
+      if (['comfort', 'save'].indexOf(p.roundDir) < 0) throw new Error('Ogiltigt val för avrundning');
+      c.roundDir = p.roundDir;
     }
     if (p.pumpMode !== undefined) {
       if (['heat', 'cool'].indexOf(p.pumpMode) < 0) throw new Error('Ogiltigt pumpläge');
@@ -2154,7 +2175,10 @@ function modeControl(st) {
       var row = st.smartTable && st.smartTable[String(b)];
       if (row) { cheap = row[0]; dear = row[2]; } else { cheap = clampT(st, cheap); dear = clampT(st, dear); }
       var norm = row ? row[1] : clampT(st, b);
-      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(cheap) + '° · normal ' + deg(norm) + '° · dyr el ' + deg(dear) + '°</p>';
+      // Har värdet avrundats till ett steg pumpen klarar visas det framräknade inom parentes.
+      var note = function (sent, i) { var w = row && row[i + 3]; return w != null && w !== sent ? ' (pumpen klarar inte ' + deg(w) + '°)' : ''; };
+      h += '<p class="mut small" style="margin:10px 0 0;text-align:center">Billig el ' + deg(cheap) + '°' + note(cheap, 0) + ' · normal ' + deg(norm) + '°' + note(norm, 1) +
+        ' · dyr el ' + deg(dear) + '°' + note(dear, 2) + '</p>';
     }
     h += '<p id="sendst" class="small" style="margin:6px 0 0;text-align:center;min-height:1.4em;color:var(--acc)">' + esc(S.sendMsg || '') + '</p>';
   } else if (c.mode === 'manual') {
@@ -2162,7 +2186,8 @@ function modeControl(st) {
   } else {
     h += '<p class="mut" style="margin:10px 0 0">Pumpen hålls avstängd.</p>';
   }
-  if (st.desired && c.mode !== 'manual') h += '<p style="margin:8px 0 0"><b>' + esc(st.desired.why) + '</b> → ' + esc(st.desired.text) + '</p>';
+  if (st.desired && c.mode !== 'manual') h += '<p style="margin:8px 0 0"><b>' + esc(st.desired.why) + '</b> → ' + esc(st.desired.text) +
+    (st.desired.want != null ? ' <span class="mut">(pumpen klarar inte ' + deg(st.desired.want) + '°)</span>' : '') + '</p>';
   return h;
 }
 
@@ -2538,6 +2563,10 @@ function viewSettings() {
       numField('s_boost', 'Höj så här mycket när elen är billig (°C)', c.boost) +
       numField('s_lower', 'Sänk så här mycket när elen är dyr (°C)', c.lower) +
       numField('s_min', 'Aldrig lägre än (°C, värme)', c.minTemp) +
+      '<label>När pumpen inte klarar den beräknade temperaturen</label><select id="s_rd">' +
+        '<option value="comfort"' + (c.roundDir !== 'save' ? ' selected' : '') + '>Närmast högre (bekvämt)</option>' +
+        '<option value="save"' + (c.roundDir === 'save' ? ' selected' : '') + '>Närmast lägre (sparar mest)</option></select>' +
+      '<p class="mut small" style="margin:4px 0 0">Gäller i läget Elpris. "Aldrig lägre än" gäller ändå. Vid kyla tvärtom: bekvämt = närmast lägre.</p>' +
       numField('s_away', 'Borta-temperatur (°C)', c.awayTemp) +
       numField('s_cb', '"Jag fryser": höj så här mycket (°C)', c.coldBoost) +
       numField('s_chr', '"Jag fryser": så här länge (timmar)', c.coldHours) +
@@ -2635,7 +2664,7 @@ function drawUsers(list) {
 function saveSettings(btn) {
   var p = {
     area: val('s_area'), vat: $('s_vat').checked, markup: val('s_mk'), cheapHours: val('s_ch'), expHours: val('s_eh'), lowerOnlyAbove: val('s_loa'),
-    pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), awayTemp: val('s_away'),
+    pumpMode: val('s_pm'), comfort: val('s_comfort'), boost: val('s_boost'), lower: val('s_lower'), minTemp: val('s_min'), roundDir: val('s_rd'), awayTemp: val('s_away'),
     coldBoost: val('s_cb'), coldHours: val('s_chr'), hotDrop: val('s_hd'), hotHours: val('s_hh'), minChangeMin: val('s_mc'), respectExternal: $('s_re').checked
   };
   if ($('s_aoff')) { p.alertOffline = $('s_aoff').checked; p.alertLowTemp = val('s_alt'); }
