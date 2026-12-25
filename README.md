@@ -126,7 +126,8 @@ Verkliga priser är en heldragen linje, gissningen en streckad linje med ett sku
 och väderprognoser som faktiskt var kända före kl. 13 dagen då gissningen gjordes. Dygnets snittpris räknas
 fram ur de senaste 90 dygnen (nyare dygn väger tyngre, halveringstid 20 dygn) med temperatur i Stockholm,
 vind i Göteborg/Karlstad, vind i Sundsvall (norrländsk vindkraft) och vind i nordvästra Tyskland, plus
-helg/röd dag. Dygnsformen tas från vardagar senaste 14 dygnen och helger/röda dagar senaste 28 dygnen.
+helg/röd dag. Sedan 2.7.1 får vind aldrig höja priset (ett positivt vindsamband sätts till 0), och mellandagar
+(27–30/12 och 2–5/1 på vardagar) får halva helgavdraget – jularna 2022–2025 spretade för mycket för en säkrare siffra. Dygnsformen tas från vardagar senaste 14 dygnen och helger/röda dagar senaste 28 dygnen.
 I slutprovet (de 4 sista veckorna, som inte användes för att välja något) blev felet 45 öre/kWh exkl. moms
 mot 48 för den gamla modellen och 50 för "snitt senaste 7 dygnen", och den pekade ut 2,3 av dygnets 4
 billigaste timmar (gamla 1,8). 5–6 dagar fram var den dock något sämre än både gamla modellen och 7-dygnssnittet.

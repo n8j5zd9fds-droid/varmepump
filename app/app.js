@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.7.0';
+const APP_VERSION = '2.7.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -1326,7 +1326,8 @@ function fc2Lin_(fit, xs) { let v = fit.b0; for (let j = 0; j < xs.length; j++) 
 function fc2Feats_(rec, k, opt) {
   const x = rec.x || {}, kind = fc2Kind_(k), out = [];
   opt.vars.forEach(function (v) { out.push(x[v] === undefined || x[v] === null ? NaN : x[v]); });
-  out.push(kind === 'off' ? 1 : 0);
+  // Mellandagar räknas som en andel av helgavdraget (opt.mellanFrac, 0–1).
+  out.push(kind === 'off' ? 1 : kind === 'mellan' && opt.mellanFrac ? opt.mellanFrac : 0);
   if (opt.mellan) { out.push(kind === 'mellan' ? 1 : 0); out.push(kind === 'klam' ? 1 : 0); }
   return out;
 }
@@ -1343,6 +1344,17 @@ function fc2Predict_(hist, fut, D, opt, info) {
   const nx = rows[0].x.length;
   rows.forEach(function (r) { r.w = r.w0; });
   let fit = fc2Ridge_(rows, nx, opt.lambda);
+  // Vind får aldrig höja priset: ett positivt vindsamband sätts till 0 och de övriga räknas om.
+  const nonPos = (opt.nonPos || []).map(function (v) { return opt.vars.indexOf(v); }).filter(function (j) { return j >= 0; });
+  const zeroed = [];
+  for (let it = 0; it < nonPos.length; it++) {
+    const bad = nonPos.filter(function (j) { return zeroed.indexOf(j) < 0 && fit.b[j] > 0; });
+    if (!bad.length) break;
+    bad.forEach(function (j) { zeroed.push(j); });
+    rows.forEach(function (r) { if (!r.x0) r.x0 = r.x; r.x = r.x0.map(function (v, j) { return zeroed.indexOf(j) >= 0 ? 0 : v; }); });
+    fit = fc2Ridge_(rows, nx, opt.lambda);
+  }
+  if (info) info.zeroed = zeroed.map(function (j) { return opt.vars[j]; });
   if (opt.robust) {   // ett enskilt extremt dygn får begränsad vikt (Huber)
     for (let it = 0; it < 2; it++) {
       const res = rows.map(function (r) { return Math.abs(r.y - fc2Lin_(fit, r.x)); }).sort(function (a, b) { return a - b; });
@@ -1393,7 +1405,10 @@ function fc2Predict_(hist, fut, D, opt, info) {
  * gissningar), fl_SE3 (skarp uppföljning), fv_SE3 (graf gissat/verkligt), bt_SE3 (resultat från testet bakåt), fh_SE3. */
 const FC2_AREA_ = 'SE3';
 const FC2_OPT_ = { vars: ['tS', 'wS', 'wN', 'wDE'], histDays: 90, half: 20, lambda: 0.15, robust: false, arF: 0,
-  shapeDays: 14, shapeDaysOff: 28, halfShape: 5, scaleShape: false, floor: 20, mellan: false };
+  shapeDays: 14, shapeDaysOff: 28, halfShape: 5, scaleShape: false, floor: 20, mellan: false,
+  // Vind får aldrig höja priset (2.7.1). Mellandagar = halva helgavdraget: jularna 2022–2025 gav andelen
+  // 1,12 / 0,36 / 1,22 / 0,53 efter hänsyn till temperatur och vind – för spretigt, därför 0,5.
+  nonPos: ['wS', 'wN', 'wDE'], mellanFrac: 0.5 };
 // Orter: Stockholm (temperatur), Göteborg och Karlstad (vind 80 m, och temperatur för gamla modellen),
 // Sundsvall (vind 100 m), nordvästra Tyskland (vind 100 m). De tre första är också gamla modellens orter.
 const FC2_LOCS_ = [[59.33, 18.07], [57.71, 11.97], [59.38, 13.50], [62.39, 17.31], [54.00, 9.00]];
@@ -2948,9 +2963,9 @@ function fc2Card(fc) {
     var sg = function (v, inv) { if (v == null) return '–'; var x = inv ? -v : v; return (x < 0 ? '−' : '+') + String(Math.abs(Math.round(x * 10) / 10)).replace('.', ','); };
     h += '<p class="mut small" style="margin-top:12px">Inlärt just nu (öre/kWh i dygnets snitt): 1° kallare i Stockholm ' + sg(fc.eff.tS, true) +
       ', 1 m/s mer vind i Göteborg/Karlstad ' + sg(fc.eff.wS) + ', i Sundsvall ' + sg(fc.eff.wN) + ', i Nordtyskland ' + sg(fc.eff.wDE) +
-      ', helg eller röd dag ' + sg(fc.eff.off) + ' (räknat på ' + fc.eff.n + ' dygn, nyare väger tyngre).</p>';
+      ', helg eller röd dag ' + sg(fc.eff.off) + ', mellandag hälften av det (räknat på ' + fc.eff.n + ' dygn, nyare väger tyngre).</p>';
   }
-  h += '<p class="mut small">Gissningen bygger på dygnsmedel senaste 90 dygnen, dygnsformen (vardag/helg) och väderprognos från Open-Meteo (CC BY 4.0). ' +
+  h += '<p class="mut small">Gissningen bygger på dygnsmedel senaste 90 dygnen, dygnsformen (vardag/helg) och väderprognos från Open-Meteo (CC BY 4.0). Mer vind får aldrig höja gissat pris. ' +
     'Elpriser från elprisetjustnu.se. Räknas om när nya priser eller nytt väder kommer' + (fc.at ? ' (senast ' + fmtT(fc.at) + ')' : '') +
     '. Den styr aldrig pumpen.' + (fc.note ? ' ' + esc(fc.note) : '') + '</p></div>';
   return h + perfCard(fc);
