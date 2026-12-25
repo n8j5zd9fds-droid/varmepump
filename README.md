@@ -122,15 +122,33 @@ Under staplarna visar fliken Elpris en linjegraf från aktuell timme till och me
 Verkliga priser är en heldragen linje, gissningen en streckad linje med ett skuggat band för osäkerheten
 (bredare ju längre fram). Ett lodrätt streck visar var kända priser slutar. Tryck på grafen för pris och tid.
 
-Gissningen bygger på dygnsformen (snittpris per timme: vardagar senaste 14 dagarna, helger och röda dagar
-senaste 28 dagarna) och en inlärd nivåskillnad mellan helg/röd dag och vardag. Röda dagar (påsk, Kristi
-himmelsfärd, midsommar m.fl. räknas ut för varje år) samt julafton, midsommarafton och nyårsafton räknas som helg. Därtill
-nivån justeras med vind- och temperaturprognos från **Open-Meteo** (gratis, ingen nyckel) för
-elområdets region. Den räknas om en gång i timmen. Efter varje dygn med verkligt pris jämförs gissningen
-med utfallet: modellen räknar om hur mycket vind och temperatur påverkar priset, rättar systematiska fel
-(per timme på dygnet och per temperatur) och väger nya dygn tyngre än gamla så den följer årstiden.
-Under grafen visas genomsnittligt fel för 1–2, 3–4 och 5–6 dagar fram och en kurva vecka för vecka.
-Felsiffrorna dyker upp efter några dygn. **Gissningen styr aldrig pumpen.**
+**Elområde SE3 (från 2.7.0)** använder en ny modell som testats bakåt på 20 veckor (aug–dec 2026) med de priser
+och väderprognoser som faktiskt var kända före kl. 13 dagen då gissningen gjordes. Dygnets snittpris räknas
+fram ur de senaste 90 dygnen (nyare dygn väger tyngre, halveringstid 20 dygn) med temperatur i Stockholm,
+vind i Göteborg/Karlstad, vind i Sundsvall (norrländsk vindkraft) och vind i nordvästra Tyskland, plus
+helg/röd dag. Dygnsformen tas från vardagar senaste 14 dygnen och helger/röda dagar senaste 28 dygnen.
+I slutprovet (de 4 sista veckorna, som inte användes för att välja något) blev felet 45 öre/kWh exkl. moms
+mot 48 för den gamla modellen och 50 för "snitt senaste 7 dygnen", och den pekade ut 2,3 av dygnets 4
+billigaste timmar (gamla 1,8). 5–6 dagar fram var den dock något sämre än både gamla modellen och 7-dygnssnittet.
+Kärnkraftsstopp (Nord Pool UMM), vatten- och kärnkraftsproduktion (eSett), solinstrålning och vind i Danmark
+testades men förbättrade inte gissningen och används inte.
+
+Historiken modellen behöver och testresultaten ligger i `app/fc_se3.json` (elpriser från elprisetjustnu.se,
+väder från Open-Meteo.com, CC BY 4.0) och hämtas en gång, så att gissningen är färdigtränad direkt. Sedan
+räknas den om bara när nya priser eller nytt väder kommer, eller när dygnet byts.
+
+Under grafen visas *Troligen billigaste dygn* och *Billigaste 4 timmar* per dygn – med "Osäkert" när
+skillnaden är mindre än det normala felet. Kortet **Så bra har den gissat** visar gissat mot verkligt
+dygnspris senaste 4 veckorna (1, 3 eller 5 dagar i förväg) och fel per vecka i öre för ny modell, gamla
+modellen och 7-dygnssnittet samt träff på billigaste timmarna. Siffror märkta *Testat bakåt* kommer från
+testet; *Skarpt* är appens egna gissningar som sparas före kl. 13 och jämförs dag för dag. De blandas aldrig.
+Osäkerhetsbandet är så brett att verkligt pris låg inom det 80 % av timmarna i testet (70 % i slutprovet i december).
+
+**Övriga elområden** använder den tidigare modellen: dygnsformen (vardagar senaste 14 dagarna, helger och röda
+dagar senaste 28 dagarna), en inlärd nivåskillnad helg/vardag och vind- och temperaturprognos från
+**Open-Meteo** (gratis, ingen nyckel). Röda dagar (påsk, Kristi himmelsfärd, midsommar m.fl.) samt julafton,
+midsommarafton och nyårsafton räknas som helg. Den gamla modellen räknas vidare även för SE3, som jämförelse.
+**Gissningen styr aldrig pumpen.**
 
 ## Historik och varningar
 
@@ -171,7 +189,7 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 ## Kvoter och data
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
-elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (bara 2 dygn bakåt, äldre väder sparas; nekas anropet används sparat väder och nytt försök görs efter en timme) (de första
+elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (SE3: ett gemensamt anrop för 5 orter; bara 2 dygn bakåt, äldre väder sparas; nekas anropet används sparat väder och nytt försök görs efter en timme) (de första
 dygnen hämtas även äldre priser för gissningen): cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.
