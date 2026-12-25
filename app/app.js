@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.8.0';
+const APP_VERSION = '2.8.1';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -2163,7 +2163,7 @@ function fc3View_(H, pc, now) {
     .map(function (d) { return { d: d, m: mean24_(byDay[d].h), e: byDay[d].g ? (dayErr[byDay[d].lead] || 0) * k : 0 }; }).sort(function (a, b) { return a.m - b.m; });
   if (cand.length && !noWx) {
     const a = cand[0], b = cand[1];
-    out.cheapDay = { ms: localMid_(a.d), avg: r1_(a.m), sure: !b || b.m - a.m >= Math.max(a.e, b.e), alt: b ? localMid_(b.d) : 0 };
+    out.cheapDay = { ms: localMid_(a.d), avg: r1_(a.m), sure: !b || b.m - a.m >= Math.max(a.e, b.e), alt: b ? localMid_(b.d) : 0, g: byDay[a.d].g, altAvg: b ? r1_(b.m) : 0, altG: !!b && byDay[b.d].g };
   }
   const hNow = hourOf_(now);
   out.cheapHours = Object.keys(byDay).sort().map(function (d) {
@@ -2591,7 +2591,7 @@ function status_(user, p) {
   const now = Date.now();
   const vis = visibleHouses_(user);
   const out = {
-    version: APP_VERSION,
+    version: p && p.v ? APP_VERSION : '',   // sidor äldre än 2.8.1 skickar inte v: de får ingen version, annars laddar de om sig till en vit sida
     me: { n: user.n, a: user.a },
     keys: { sensibo: hasProp_('SENSIBO_KEY'), github: hasProp_('GITHUB_TOKEN') },
     houses: vis.map(function (H) { return { id: H.id, name: H.name }; }),
@@ -2880,7 +2880,7 @@ button:disabled{opacity:.5}
 .tbl tr.b td{font-weight:700}
 .tbl{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}.tbl th{font-weight:600;color:var(--mut);font-size:12px;text-align:right;padding:4px 2px}.tbl td{text-align:right;padding:5px 2px;border-top:1px solid var(--line)}.tbl th:first-child,.tbl td:first-child{text-align:left}
 h3.tag{font-size:13px;margin:16px 0 6px;display:inline-block;padding:3px 9px;border-radius:999px;background:var(--bg);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}h3.tag.skarp{background:#ea580c22;color:#ea580c}
-.cheaph li{padding:8px 0}.cheaph li span:first-child{min-width:5.5em}
+.cheaph li{padding:8px 0}.chp{text-align:right}@media(max-width:350px){.cheaph li span:first-child{flex:none;min-width:0;width:4.2em}.cheaph .chp{flex:none}}.chp b{display:inline-block;color:#fff;border-radius:8px;padding:4px 9px;font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}.chp small{display:block;color:var(--mut);font-size:12px;margin-top:2px}.cheaph li span:first-child{min-width:5.5em}
 .errrow{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.errrow div{display:flex;flex-direction:column}.errrow b{font-size:17px}
 .housebar{margin:0 0 14px}.housebar button{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .updguide ol{padding-left:22px;margin:6px 0 12px}.updguide li{margin:6px 0}
@@ -2978,8 +2978,8 @@ function render(html, showNav) {
   // Samma vy som förut (t.ex. efter + eller −): behåll scrollpositionen.
   var key = (T ? S.tab : 'out') + (S.guide ? 'g' + S.guide.step : '');
   var y = window.scrollY;
-  if (S.newVer && S.st) html = '<div class="banner upd">Ny version ' + esc(S.st.version) + ' är installerad. ' +
-    (reloadUrl() ? '<a href="' + esc(reloadUrl()) + '" target="_top">Tryck här för att ladda om</a>' : 'Ladda om sidan') + '.</div>' + html;
+  if (S.newVer && S.st && !(S.tab === 'settings' && S.upd && S.upd.done)) html = '<div class="banner upd">Ny version ' + esc(S.st.version) + ' är installerad.' +
+    (reloadUrl() ? '<a href="' + esc(reloadUrl()) + '" target="_top"><button class="full">Ladda om appen</button></a>' : ' Ladda om sidan.') + '</div>' + html;
   $('app').innerHTML = html;
   $('nav').innerHTML = showNav ? navHtml() : '';
   window.scrollTo(0, key === S.viewKey ? y : 0);
@@ -3058,7 +3058,7 @@ function doFirst(ev) {
 
 /* ---------- Data ---------- */
 function refresh(btn) {
-  var p = call('status', btn ? { fresh: true } : {});
+  var p = call('status', btn ? { fresh: true, v: BOOT.v || 1 } : { v: BOOT.v || 1 });
   if (btn) busy(btn, p);
   return p.then(function (st) {
     // Servern har en nyare version än sidan: ladda om sidan automatiskt (en gång).
@@ -3738,6 +3738,13 @@ function modelsTxt(fc) {
   return '<p style="margin:12px 0 0"><b>Med just nu:</b> ' + (l.length ? (l.length > 1 ? 'modell ' + l.slice(0, -1).join(', ') + ' och ' + l[l.length - 1] : 'bara modell ' + l[0]) : 'ingen modell') + '</p>' +
     miss.map(function (m) { return '<p class="mut small" style="margin:2px 0 0">Modell ' + nm[m] + ' är inte med: ' + esc(w[m]) + '.</p>'; }).join('');
 }
+function caKr(v, g) { return (g ? 'ca&nbsp;' : '') + krp(v) + '&nbsp;kr'; }
+/* Rutans färg: mörkgrön (lägst) → mörkgul → mörkröd (högst), jämnt efter priset. Under 10 öre skillnad: grå. Vit text syns på alla. */
+function priceCol(v, lo, hi) {
+  if (hi - lo < 10) return '#4b5563';
+  var C = [[21, 111, 54], [138, 98, 0], [170, 28, 28]], t = (v - lo) / (hi - lo) * 2, i = t < 1 ? 0 : 1;
+  return 'rgb(' + C[i].map(function (a, j) { return Math.round(a + (C[i + 1][j] - a) * (t - i)); }).join(',') + ')';
+}
 function fc3Cards(fc) {
   var h = fcBusyTxt(fc);
   if (!fc.K || !Object.keys((fc.p || {}).s || {}).length) return h + '<div class="card"><h2>Gissat elpris</h2><p class="mut">' + esc(fc.err || 'Gissningen räknas fram inom 5 minuter') + '.' +
@@ -3750,12 +3757,13 @@ function fc3Cards(fc) {
     var cd = fc.cheapDay;
     x += '<p style="margin:14px 0 2px"><b>Troligen billigaste dygn</b></p><p style="margin:0">' +
       (cd.sure ? esc(dayName(cd.ms)) + ' <span class="mut">· snitt ' + krp(cd.avg) + ' kr/kWh</span>'
-               : 'Osäkert <span class="mut">– ' + esc(dayName(cd.ms)) + ' eller ' + esc(dayName(cd.alt).toLowerCase()) + ', skillnaden är mindre än det normala felet</span>') + '</p>';
+               : 'Osäkert <span class="mut">– ' + esc(dayName(cd.ms)) + ' (' + caKr(cd.avg, cd.g) + ') eller ' + esc(dayName(cd.alt).toLowerCase()) + ' (' + caKr(cd.altAvg, cd.altG) + '), skillnaden är mindre än det normala felet</span>') + '</p>';
   }
   if (fc.cheapHours && fc.cheapHours.length) {
+    var av = fc.cheapHours.map(function (c) { return c.avg; }), lo = Math.min.apply(null, av), hi = Math.max.apply(null, av);
     x += '<p style="margin:14px 0 4px"><b>Billigaste 4 timmar</b></p><ul class="list cheaph">' + fc.cheapHours.map(function (c) {
-      return '<li class="row between"><span>' + esc(dayName(c.ms)) + '</span><span><b>' + hoursTxt(c.h) + '</b></span><span class="mut small" style="text-align:right">' +
-        (c.sure ? krp(c.avg) + ' kr' + (c.g ? ' · gissning' : '') : 'Osäkert') + '</span></li>';
+      return '<li class="row between"><span>' + esc(dayName(c.ms)) + '</span><span><b>' + hoursTxt(c.h) + '</b></span><span class="chp"><b style="background:' + priceCol(c.avg, lo, hi) + '">' + caKr(c.avg, c.g) + '</b>' +
+        (c.g ? '<small>' + (c.sure ? 'gissning' : 'osäkert') + '</small>' : '') + '</span></li>';
     }).join('') + '</ul>';
   }
   x += '<p class="mut small">Snittet av modellerna nedan, och det som alla råd bygger på. Räknas om när nya priser eller nytt väder kommer' + (fc.at ? ' (senast ' + fmtDT(fc.at) + ')' : '') + '. Gissningen styr aldrig pumpen.</p>';
@@ -4067,9 +4075,9 @@ function restoreUpd(btn) {
 }
 function autoReload() {
   var u = reloadUrl();
-  try { if (u) window.top.location.href = u; else location.reload(); } catch (e) { try { location.reload(); } catch (e2) {} }
-  // Om webbläsaren inte tillåter automatisk omladdning: visa en knapp.
-  setTimeout(function () { if (S.st) { S.newVer = true; draw(); } }, 4000);
+  // Ett enda försök. Stoppar webbläsaren det är sidan kvar med en knapp. Ladda aldrig om ramen själv: den är tom hos Google (vit sida).
+  S.newVer = true;
+  try { if (u) window.top.location.href = u; } catch (e) { /* knappen visas */ }
 }
 function reloadUrl() { return BOOT.k && BOOT.k === T ? keepUrl() : BOOT.url; }
 function updHtml() {
