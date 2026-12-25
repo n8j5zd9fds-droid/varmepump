@@ -122,11 +122,11 @@ Under staplarna visar fliken Elpris en linjegraf från aktuell timme till och me
 Verkliga priser är en heldragen linje, gissningen en streckad linje med ett skuggat band för osäkerheten
 (bredare ju längre fram). Ett lodrätt streck visar var kända priser slutar. Tryck på grafen för pris och tid.
 
-### SE3 (från 2.8.0): tre modeller och en sammanvägd
+### SE3: fyra modeller och en sammanvägd
 
-Fliken Elpris visar fyra likadana 7-dygnsgrafer under varandra. **Sammanvägd** är det raka snittet av de modeller
+Fliken Elpris visar fem likadana 7-dygnsgrafer under varandra. **Sammanvägd** är det raka snittet av de modeller
 som finns just då och bestämmer alla råd (*Troligen billigaste dygn*, *Billigaste 4 timmar*, laddrådet).
-Under grafen står vilka modeller som är med. Alla fyra har samma skala när de visar samma dygn.
+Under grafen står vilka modeller som är med. Alla fem har samma skala när de visar samma dygn.
 
 - **Modell 1** är modellen från 2.7.2, oförändrad: dygnsmedel ur de senaste 90 dygnen (halveringstid 20 dygn) med
   temperatur i Stockholm, vind i Göteborg/Karlstad, Sundsvall och nordvästra Tyskland samt helg/röd dag, och
@@ -141,14 +141,15 @@ Under grafen står vilka modeller som är med. Alla fyra har samma skala när de
   (CC BY 4.0). Var det sista kända dygnet en gissning i filen flyttas prognosen mot det verkliga priset, annars
   används den som den är. Filen behandlas som ren data och godkänns bara om området, enheten, antalet timmar och
   priserna är rimliga och den är högst 48 timmar gammal.
+- **Modell 4 (Chronos)** (från 2.9.0) är Chronos-2 från Amazon, uträknad varje dag av 8bitcat (CC BY 4.0). Den ligger i
+  samma fil som modell 3 och hanteras på samma sätt.
 
 Fel per timme i öre/kWh exkl. moms, räknat med appens egen kod och bara det som var känt kl. 13:30 varje dag:
 
 | Dygn framåt | 1 | 3 | 5 |
 |---|---|---|---|
 | Hela 2026: modell 1 → sammanvägd | 22,4 → 20,6 | 30,5 → 28,3 | 33,3 → 32,1 |
-| 28 okt–26 dec: modell 1 → sammanvägd | 36,2 → 32,8 | 47,6 → 42,7 | 54,8 → 51,7 |
-| December: modell 1 → sammanvägd | 33,3 → 29,3 | 47,1 → 34,3 | 56,0 → 47,0 |
+| 28 okt–26 dec: modell 1 → sammanvägd | 36,2 → 32,7 | 47,6 → 42,3 | 54,8 → 50,2 |
 
 Den öppna prognosen finns bara från slutet av oktober 2026, så före dess är den sammanvägda snittet av modell 1 och 2.
 Gissningen är osäkrast vid snabba prisfall och pristoppar och för dygn 4–6.
@@ -168,12 +169,13 @@ timme, antal nätter, nattens tider och av/på ställs in per hus. Rådet sparas
 kända. Det är bara ett råd och styr ingenting.
 
 **Så bra har den gissat** visar fel per timme, fel kl. 00–08, medelfel med tecken och träff på dygnets 4 billigaste
-timmar för den sammanvägda, modell 1–3 och 7-dygnssnittet, 1, 3 och 5 dygn framåt, senaste 14 och 30 dygnen.
+timmar för den sammanvägda, modell 1–4 och 7-dygnssnittet, 1, 3 och 5 dygn framåt, senaste 14 och 30 dygnen.
 *Testat bakåt* och *Skarpt* blandas aldrig. Osäkerhetsbanden täckte 80 % av timmarna i testet.
 
 Saknas väder eller den öppna prognosen räknas gissningen på de modeller som finns, och sidan säger vad som saknas.
-Historiken ligger i `app/fc3_se3.json` (elpriser från elprisetjustnu.se, väder från Open-Meteo.com, CC BY 4.0, och
-8bitcat Elprisprognos, CC BY 4.0) och läses in en gång. `app/fc_se3.json` finns kvar för version 2.7.x.
+Historiken ligger i `app/fc4_se3.json` (elpriser från elprisetjustnu.se, väder från Open-Meteo.com, CC BY 4.0, och
+8bitcat Elprisprognos, CC BY 4.0) och läses in en gång. `app/fc3_se3.json` och
+`app/fc_se3.json` finns kvar för äldre versioner.
 
 ### Övriga elområden
 
@@ -187,6 +189,25 @@ midsommarafton och nyårsafton räknas som helg.
 
 Fliken **Historik** visar innetemperatur, inställd temperatur och elpris för senaste dygnet eller 3 dygn
 (en mätpunkt var 15:e minut).
+
+### Sparad historik (från 2.9.0)
+
+1 september–31 maj sparas varje timme per hus: innetemperatur, utetemperatur, sol, inställd temperatur, pump på/av och vad
+som styrde. Den här och förra säsongen sparas per timme, äldre som dygnsvärden. Allt ligger komprimerat i användarens egna
+egenskaper i Google (ungefär 3 kB per hus och månad). Väder kommer från Open-Meteo.com (CC BY 4.0), ett anrop för alla hus
+och högst 8 per dygn. Platsen hämtas från Sensibo eller från orten i lådans inställningar och avrundas till två decimaler.
+
+### Svarta lådan (från 2.9.0)
+
+Kortet överst i Historik. **Den styr aldrig pumpen.** Varje natt lär den sig husets värmeförlust, luft, stomme, sol och
+gratisvärme. När morgondagens pris är känt räknar den ut den billigaste planen för läge 0–5 (så många grader temperaturen
+får svänga). Timmar som har börjat ändras aldrig. Varje dygn räknas två gånger i samma husmodell, det du gjorde och planen,
+med samma väder, pris och störningar. Pumpens el kommer från databladet. COP vid låg effekt (15 % bättre) och hela
+COP-kurvan för Gree Amber 35 är antagna.
+
+Test på simulerade hus med kända värden, 25–40 dygn: värmebehovet blev rätt inom 17 % och avkylningen inom 33 %, men besparingen kom inom
+25 % av facit bara i 3 av 8 körningar. Felet var 0–6 % av elkostnaden, och det är ± på kortet. Lådan ser bara temperaturer,
+inte verklig förbrukning. Med uppmätt förbrukning kan felet bli mindre.
 
 Under *Inställningar → Varningar via mejl* anger du upp till 3 mejladresser (gäller alla hus). Mejlen
 börjar med husets namn. Du får mejl när

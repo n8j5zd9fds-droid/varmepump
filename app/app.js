@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.8.1';
+const APP_VERSION = '2.9.0';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -116,6 +116,8 @@ function tick() {
   }
   // Prisgissningen räknas efter styrningen och kan aldrig påverka den.
   try { forecastTick_(); } catch (e) { /* visas i Elpris-fliken */ }
+  // Historiken och svarta lådan sist. De läser bara och skickar aldrig något till pumpen.
+  try { boxTick_(); } catch (e) { /* visas i Historik */ }
 }
 
 /** Daglig städning av utgångna sessioner och vakthund. */
@@ -184,6 +186,8 @@ const ACTIONS_ = {
   history:       { fn: function (p, u) { return getJson_('hh_' + houseFor_(p, u).id, []); } },
   fcHistory:     { fn: function (p, u) { const H = houseFor_(p, u); return fc2Uses_(H.area) ? fc3History_(H, Date.now()) : { days: {} }; } },
   fcRun:         { fn: function (p, u) { return fc2Uses_(houseFor_(p, u).area) ? fc3Run_() : true; } },
+  box:           { fn: function (p, u) { return boxView_(houseFor_(p, u)); } },
+  saveBox:       { fn: function (p, u) { return saveBox_(houseFor_(p, u), p, u); } },
   saveCharge:    { fn: function (p, u) { return saveCharge_(houseFor_(p, u), p, u); } },
 
   setKey:        { admin: true, fn: function (p, u) { return setKey_(p, u); } },
@@ -1683,7 +1687,7 @@ function chargeBin_(d) { return d < 5 ? 0 : d < 15 ? 1 : d < 30 ? 2 : 3; }   // 
  *   f3x_SE3*  från startfilen: osäkerhetsband, normala fel och säkerheten för laddrådet
  *   f3p_SE3*  timpriser 284 dygn          f3w_SE3*  väderprognoser som de såg ut kvällen före (modell 2)
  *   f3g_SE3*  låsta gissningar            f3e_SE3*  uppföljning per dygn    f3q_SE3*  gissningar som väntar på facit
- *   ch_<hus>  sparade laddråd
+ *   f3c_SE3*  modell 4 (Chronos): låsta gissningar och de som väntar på facit   ch_<hus>  sparade laddråd
  * Modell 1 är 2.7.2 oförändrad: 90 dygn priser och väder i wx2_SE3 (samma format som förut, så att
  * "Återställ förra versionen" fungerar). */
 const FC2_AREA_ = 'SE3';
@@ -1694,19 +1698,21 @@ const FC2_OPT_ = { vars: ['tS', 'wS', 'wN', 'wDE'], histDays: 90, half: 20, lamb
   nonPos: ['wS', 'wN', 'wDE'], mellanFrac: 0.5,
   // 2.7.2 (valt på de 16 veckorna före slutprovet): timankare g=1, T=12 timmar och spärr mot språng vid midnatt.
   hourG: 1, hourT: 12, hourMode: 'jump', jumpCap: true };
-const F3_FILE_ = 'app/fc3_se3.json';
-const F3_FILE_ID_ = '2.8.0';      // byts när startfilen ska läsas in på nytt
+const F3_FILE_ = 'app/fc4_se3.json';
+const F3_FILE_ID_ = '2.9.0';      // byts när startfilen ska läsas in på nytt
 const F3_PX_DAYS_ = 284;          // 270 dygn träning + 6 dygn framåt + 7 dygn bakåt
 const F3_WX_DAYS_ = 277;
 const F3_LOCK_DAYS_ = 100;        // så långt bakåt går det att bläddra
-const F3_SER_ = ['s', 'm1', 'm2', 'm3'];   // sammanvägd (bestämmer alla råd), modell 1, 2 och 3
+const F3_SER_ = ['s', 'm1', 'm2', 'm3'];   // sammanvägd (bestämmer alla råd), modell 1, 2 och 3. Modell 4 sparas för sig (f3c_SE3) så att 2.8.1 kan läsa resten.
+const F3_ALL_ = F3_SER_.concat(['m4']);
 const F3_LEADS_ = [1, 3, 5];
 const F3_WX_MAX_ = 8;             // väderanrop per dygn, även nekade
 const F3_OPEN_FROM_ = '10:45';
 const F3_OPEN_MAX_ = 8;           // försök per dygn
 const F3_OPEN_AGE_ = 48 * HOUR_;
-const F3_OPEN_URL_ = 'https://8bitcat.github.io/elprisprognos/api/v1/SE3/senaste.json';
-const F3_OPEN_URL2_ = 'https://raw.githubusercontent.com/8bitcat/elprisprognos/main/api/v1/SE3/senaste.json';   // samma fil i repot
+const F3_OPEN_URL_ = 'https://8bitcat.github.io/elprisprognos/api/v1/SE3/prognoser/';   // <datum>.json, modell 3 och 4 i samma fil
+const F3_OPEN_URL2_ = 'https://raw.githubusercontent.com/8bitcat/elprisprognos/main/api/v1/SE3/prognoser/';   // samma fil i repot
+const F3_OLD_ = ['py_SE3', 'bt_SE3', 'fc2_SE3', 'fs2_SE3', 'fl_SE3', 'fv_SE3', 'fh_SE3'];   // från 2.7, läses inte av 2.8.0 och senare
 // Orter i det enda väderanropet. 0–4: modell 1 (Stockholm, Göteborg, Karlstad, Sundsvall, Nordtyskland).
 // 5–11: modell 2 (Tyskland ×3, Danmark, SE3 ×2, SE2). Temperatur för modell 2 är ort 0 och 1, sol är ort 6 och 7.
 const F3_LOCS_ = [[59.33, 18.07], [57.71, 11.97], [59.38, 13.50], [62.39, 17.31], [54.00, 9.00],
@@ -1781,7 +1787,12 @@ function fc3Load_(st, now) {
     };
     const P = add('f3p_SE3', j.px, unpackPx_, packPx_);
     add('f3w_SE3', j.wx, function (p) { return unpackDays_(p, same_); }, function (o) { return packDays_(o, same_); });
-    const G = getBig_('f3g_SE3', {}); Object.keys(j.lock).forEach(function (k) { if (!G[k]) G[k] = j.lock[k]; }); putBig_('f3g_SE3', G);
+    // Testade bakåt räknas om (med modell 4). Skarpa gissningar (1) ändras aldrig.
+    withLock_(function () {
+      const G = getBig_('f3g_SE3', {}), C = getBig_('f3c_SE3', { g: {}, q: {} }), l4 = j.lock4 || {};
+      Object.keys(j.lock).forEach(function (k) { if (G[k] && G[k][1] === 1) return; G[k] = j.lock[k]; if (l4[k]) C.g[k] = l4[k]; });
+      putBig_('f3g_SE3', G); putBig_('f3c_SE3', C);
+    });
     const E = getBig_('f3e_SE3', { b: {}, s: {} }); E.b = j.ev; putBig_('f3e_SE3', E);
     putBig_('f3x_SE3', j.x);
     // Modell 1: väder 90 dygn bakåt och timpriser 28 dygn, bara det som saknas.
@@ -1791,7 +1802,7 @@ function fc3Load_(st, now) {
     for (let i = 0; i <= FC_HIST_DAYS_; i++) { const k = dayAdd_(today, -i); if (!ph.d[k] && P[k]) ph.d[k] = P[k]; }
     setJson_('ph_SE3', ph);
     if (j.cur && !(st.wx && st.wx.at >= j.cur.at)) st.wx = Object.assign(st.wx || {}, { at: j.cur.at, d: j.cur.d });
-    if (j.open && !(st.open && st.open.at >= j.open.at)) st.open = j.open;
+    if (j.open && !(st.open && (st.open.at > j.open.at || (st.open.at === j.open.at && st.open.c)))) st.open = j.open;
     st.file = F3_FILE_ID_; delete st.fileErr; delete st.fileNext; delete st.fileN;
   } catch (e) {
     st.fileN = (st.fileN || 0) + 1; st.fileErr = cleanErr_(e).slice(0, 200);
@@ -1880,40 +1891,51 @@ function openParse_(text, now) {
   if (now - at > F3_OPEN_AGE_) bad('äldre än 48 timmar');
   if (kt < dayAdd_(u[1], -2) || kt > dayAdd_(u[1], 1)) bad('fel sista kända dygn');
   const name = j.huvudmodell && j.huvudmodell.timme, T = j.timmar;
-  const rows = typeof name === 'string' && T && Object.prototype.hasOwnProperty.call(T, name) ? T[name] : null;
-  if (!Array.isArray(rows) || rows.length < 23 || rows.length > 1000) bad('timmar saknas');
-  const per = {}; let prev = 0;
-  rows.forEach(function (x) {
-    const t = Date.parse(x && x.start), p = x && x.p50;
-    if (!isFinite(t) || t % HOUR_ || (prev && t !== prev + HOUR_)) bad('lucka i timmarna');
-    if (typeof p !== 'number' || !isFinite(p) || p < -5 || p > 20) bad('orimligt pris');
-    prev = t; const k = dayKey_(t); (per[k] = per[k] || []).push([t, p * 100]);
-  });
-  const d = {}, ks = Object.keys(per).sort();
-  if (ks[0] !== dayAdd_(kt, 1)) bad('fel första dygn');
-  ks.slice(0, 9).forEach(function (k) {
-    if (per[k].length !== dayHours_(k).length || per[k].length < 23 || per[k].length > 25) bad('ofullständigt dygn');
-    d[k] = to24_(per[k]);
-  });
-  return { at: at, kt: kt, m: name.replace(/[^\w.-]/g, '').slice(0, 20), d: d };
+  const take = function (key) {
+    const rows = typeof key === 'string' && T && Object.prototype.hasOwnProperty.call(T, key) ? T[key] : null, d = {};
+    if (!Array.isArray(rows) || rows.length < 23 || rows.length > 1000) bad('timmar saknas');
+    const per = {}; let prev = 0;
+    rows.forEach(function (x) {
+      const t = Date.parse(x && x.start), p = x && x.p50;
+      if (!isFinite(t) || t % HOUR_ || (prev && t !== prev + HOUR_)) bad('lucka i timmarna');
+      if (typeof p !== 'number' || !isFinite(p) || p < -5 || p > 20) bad('orimligt pris');
+      prev = t; const k = dayKey_(t); (per[k] = per[k] || []).push([t, p * 100]);
+    });
+    const ks = Object.keys(per).sort();
+    if (ks[0] !== dayAdd_(kt, 1)) bad('fel första dygn');
+    ks.slice(0, 9).forEach(function (k) {
+      if (per[k].length !== dayHours_(k).length || per[k].length < 23 || per[k].length > 25) bad('ofullständigt dygn');
+      d[k] = to24_(per[k]);
+    });
+    return d;
+  };
+  // Modell 3 och 4 godkänns var för sig: är den ena trasig används ändå den andra.
+  const out = { at: at, kt: kt, m: '', d: {}, c: null }; let e3 = null;
+  try { out.d = take(name); out.m = name.replace(/[^\w.-]/g, '').slice(0, 20); } catch (e) { e3 = e; }
+  try { out.c = take('chronos2'); } catch (e) { if (e3) throw e3; out.ce = cleanErr_(e).slice(0, 120); }
+  if (e3) out.de = cleanErr_(e3).slice(0, 120);
+  return out;
 }
 
 /** Hämtar den öppna prognosen från 10:45, högst en gång i timmen tills dagens finns och högst 8 försök per dygn. */
 function fc3Open_(st, now) {
   const o = st.open || null, t = st.ot = st.ot || {}, today = dayKey_(now);
   if (t.day !== today) { t.day = today; t.n = 0; t.last = 0; }
-  if (o && dayKey_(o.at) === today) return;
+  if (o && dayKey_(o.at) === today && o.c !== undefined) return;   // utan c: hämtad av 2.8, som inte sparade modell 4
   if (hm_(now) < F3_OPEN_FROM_ || t.n >= F3_OPEN_MAX_ || (t.last && now - t.last < HOUR_)) return;
   t.n++; t.last = now;
   let err = '';
-  [F3_OPEN_URL_, F3_OPEN_URL2_].some(function (url) {
+  // Dagens fil. Finns den inte än och den sparade är äldre än gårdagens (eller saknas) hämtas gårdagens så länge.
+  const yest = dayAdd_(today, -1), urls = [F3_OPEN_URL_ + today + '.json', F3_OPEN_URL2_ + today + '.json'];
+  if (!o || o.c === undefined || dayKey_(o.at) < yest) urls.push(F3_OPEN_URL_ + yest + '.json', F3_OPEN_URL2_ + yest + '.json');
+  urls.some(function (url, i) {
     try {
       const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
       if (r.getResponseCode() !== 200) throw new Error('Öppna prognosen svarade ' + r.getResponseCode());
       const nw = openParse_(r.getContentText('UTF-8'), now);
-      if (!st.open || nw.at > st.open.at) st.open = nw;
-      err = ''; return true;
-    } catch (e) { err = cleanErr_(e).slice(0, 160); return false; }
+      if (!st.open || nw.at > st.open.at || (nw.at === st.open.at && st.open.c === undefined)) st.open = nw;
+      err = nw.de || nw.ce || ''; return true;
+    } catch (e) { if (i < 2 || !err) err = cleanErr_(e).slice(0, 160); return false; }
   });
   t.err = err;
 }
@@ -1957,16 +1979,17 @@ function mean7_(P, K) {
   return r;
 }
 /** Skarp uppföljning: jämför gissningarna som gjordes när morgondagens pris kom med verkligt pris, dygn 1, 3 och 5. */
-function fc3Evaluate_(P, G, Q, E) {
+function fc3Evaluate_(P, G, Q, E, C) {
   let ch = false;
   Object.keys(Q).forEach(function (K) {
     F3_LEADS_.forEach(function (l, i) {
-      const t = dayAdd_(K, l), g = l === 1 ? (G[t] && G[t][1] ? G[t].slice(2) : null) : Q[K][l];
+      const t = dayAdd_(K, l), g = l === 1 ? (G[t] && G[t][1] ? G[t].slice(2, 6) : null) : Q[K][l];
       if (!P[t] || !g || (E.s[t] && E.s[t][i])) return;
-      const row = E.s[t] = E.s[t] || [0, 0, 0];
-      row[i] = g.concat([mean7_(P, K)]).map(function (p) { return fc3Score_(p, P[t]); }); ch = true;
+      const row = E.s[t] = E.s[t] || [0, 0, 0], c = l === 1 ? C.g[t] : C.q[K] && C.q[K][l];
+      // Ordning: sammanvägd, modell 1–3, snitt 7 dygn, modell 4 (sist, så att 2.8.1 läser rätt kolumner).
+      row[i] = g.concat([mean7_(P, K), c || null]).map(function (p) { return fc3Score_(p, P[t]); }); ch = true;
     });
-    if (P[dayAdd_(K, 5)]) { delete Q[K]; ch = true; }
+    if (P[dayAdd_(K, 5)]) { delete Q[K]; delete C.q[K]; ch = true; }
   });
   const ks = Object.keys(E.s).sort(); while (ks.length > 45) { delete E.s[ks.shift()]; ch = true; }
   return ch;
@@ -1977,7 +2000,7 @@ function fc3Sum_(ev) {
   return { p: [14, 30].map(function (N) { const u = ks.slice(-N); return [u[0], u[u.length - 1], u.length]; }), t: [14, 30].map(function (N) {
     const use = ks.slice(-N);
     return F3_LEADS_.map(function (l, i) {
-      return [0, 1, 2, 3, 4].map(function (q) {
+      return [0, 1, 2, 3, 4, 5].map(function (q) {
         const s = [0, 0, 0, 0]; let n = 0;
         use.forEach(function (k) { const r = ev[k][i] && ev[k][i][q]; if (r) { n++; for (let c = 0; c < 4; c++) s[c] += r[c]; } });
         return n ? [r1_(s[0] / n / 10), r1_(s[1] / n / 10), r1_(s[2] / n / 10), Math.round(s[3] / n * 100) / 100, n] : 0;
@@ -1987,12 +2010,16 @@ function fc3Sum_(ev) {
 }
 
 /** Låser gissningen för ett dygn. Skrivs en enda gång: finns dygnet redan rörs det aldrig. Huvudlåset gör att två körningar inte kan skriva samtidigt. */
-function fc3LockDay_(k, row, today) {
+function fc3LockDay_(k, row, m4, today) {
   return withLock_(function () {
     const G = getBig_('f3g_SE3', {});
     if (G[k]) return G;
+    const C = getBig_('f3c_SE3', { g: {}, q: {} }), from = dayAdd_(today, -F3_LOCK_DAYS_);
+    if (m4) C.g[k] = m4; else delete C.g[k];
+    Object.keys(C.g).forEach(function (d) { if (d < from) delete C.g[d]; });
+    putBig_('f3c_SE3', C);
     G[k] = row;
-    Object.keys(G).forEach(function (d) { if (d < dayAdd_(today, -F3_LOCK_DAYS_)) delete G[d]; });
+    Object.keys(G).forEach(function (d) { if (d < from) delete G[d]; });
     putBig_('f3g_SE3', G);
     return G;
   });
@@ -2003,6 +2030,7 @@ function fc3Update_(now) {
   const st = getJson_('f3_SE3', {}), today = dayKey_(now), tomorrow = dayAdd_(today, 1);
   const before = JSON.stringify(st);
   try {
+    F3_OLD_.forEach(function (k) { if (hasProp_(k)) props_().deleteProperty(k); });
     fc3Load_(st, now); fc3Weather_(st, now); fc3Open_(st, now);
     const pc = readPrices_('SE3');
     const last = hasDay_(pc, tomorrow) ? tomorrow : hasDay_(pc, today) ? today : '';
@@ -2039,22 +2067,24 @@ function fc3Compute_(st, now, today) {
   const m2 = run('m2', function () { return m2Predict_(P, W, K, cur, 6); }, Object.keys(W).length < 60 ? 'historiken är inte inläst än' : 'väderprognos saknas');
   const op = st.open && now - st.open.at <= F3_OPEN_AGE_ ? st.open : null;
   const m3 = run('m3', function () { return m3Predict_(op, P, K, 6); }, !st.open ? 'öppna prognosen är inte hämtad än' : !op ? 'öppna prognosen är äldre än 48 timmar' : 'dygnet finns inte i öppna prognosen');
-  const p = { s: mixPredict_([m1, m2, m3], K, 6), m1: m1, m2: m2, m3: m3 };
+  const m4 = run('m4', function () { return m3Predict_(op && op.c ? { kt: op.kt, d: op.c } : null, P, K, 6); }, !st.open || op && op.c === undefined ? 'Chronos är inte hämtad än' : !op ? 'Chronos är äldre än 48 timmar' : 'Chronos saknas i dagens fil');
+  const p = { s: mixPredict_([m1, m2, m3, m4], K, 6), m1: m1, m2: m2, m3: m3, m4: m4 };
   if (!p.s[dayAdd_(K, 1)]) { st.err = have < 14 ? 'Prishistoriken hämtas fortfarande' : 'Väderhistorik saknas'; st.errAt = now; }
   else { st.err = ''; }
 
   // Lås gissningen för det första okända dygnet när K:s pris nyss kommit: kvällen före K, eller senare om priset var sent.
   // Missas tillfället blir dygnet "saknas" – en gissning som görs senare sparas aldrig i efterhand.
   const t1 = dayAdd_(K, 1), int = function (a) { return a ? a.map(Math.round) : 0; }, came = K > today || st.K === dayAdd_(K, -1);
-  let G = getBig_('f3g_SE3', {}), chQ = false; const Q = getBig_('f3q_SE3', {});
+  let G = getBig_('f3g_SE3', {}), chQ = false; const Q = getBig_('f3q_SE3', {}), C = getBig_('f3c_SE3', { g: {}, q: {} });
   if (came && !G[t1] && p.s[t1]) {
-    G = fc3LockDay_(t1, [Math.round(now / 60000), 1].concat(F3_SER_.map(function (s) { return int(p[s][t1]); })), today);
+    G = fc3LockDay_(t1, [Math.round(now / 60000), 1].concat(F3_SER_.map(function (s) { return int(p[s][t1]); })), int(m4[t1]), today);
+    C.g = getBig_('f3c_SE3', C).g; C.q[K] = {}; [3, 5].forEach(function (l) { C.q[K][l] = int(m4[dayAdd_(K, l)]); });
     Q[K] = {}; [3, 5].forEach(function (l) { Q[K][l] = F3_SER_.map(function (s) { return int(p[s][dayAdd_(K, l)]); }); }); chQ = true;
   }
   if (p.s[t1]) st.K = K;
   const E = getBig_('f3e_SE3', { b: {}, s: {} });
-  if (fc3Evaluate_(P, G, Q, E)) { putBig_('f3e_SE3', E); chQ = true; }
-  if (chQ) putBig_('f3q_SE3', Q);
+  if (fc3Evaluate_(P, G, Q, E, C)) { putBig_('f3e_SE3', E); chQ = true; }
+  if (chQ) { putBig_('f3q_SE3', Q); Object.keys(C.q).forEach(function (k) { if (!Q[k]) delete C.q[k]; }); putBig_('f3c_SE3', C); }
 
   // Det som sidan visar utan att läsa historiken.
   const bias = function (ev) { const ks = Object.keys(ev).sort().slice(-14).filter(function (k) { return ev[k][0] && ev[k][0][0]; }); return ks.length >= 3 ? [r1_(ks.reduce(function (s, k) { return s + ev[k][0][0][2]; }, 0) / ks.length / 10), ks.length] : null; };
@@ -2141,7 +2171,7 @@ function saveCharge_(H, p, user) {
 
 /* ---------- Det som Elpris-fliken visar ---------- */
 
-/** Startläget: kända priser, gissningar framåt för alla fyra, råd, uppföljning och laddkortet – i husets visade pris. */
+/** Startläget: kända priser, gissningar framåt för alla fem, råd, uppföljning och laddkortet – i husets visade pris. */
 function fc3View_(H, pc, now) {
   const st = getJson_('f3_SE3', {}), v = getJson_('f3v_SE3', null); let x = null; try { x = getBig_('f3x_SE3', null); } catch (e) { /* band och säkerhet visas inte */ }
   const today = dayKey_(now), k = H.vat ? 1.25 : 1, sh = function (o) { return r1_(shownPrice_(H, o)); };
@@ -2153,7 +2183,7 @@ function fc3View_(H, pc, now) {
   if (!v) return out;
   out.K = v.K; out.why = v.why; out.open = v.open; out.eff = v.eff; out.n = v.n;
   const days = []; for (let i = 0; i < FC_DAYS_; i++) { const d = dayAdd_(today, i); if (!out.known[d]) days.push(d); }
-  F3_SER_.forEach(function (s) { out.p[s] = {}; days.forEach(function (d) { if (v.p[s] && v.p[s][d]) out.p[s][d] = v.p[s][d].map(sh); }); });
+  F3_ALL_.forEach(function (s) { out.p[s] = {}; days.forEach(function (d) { if (v.p[s] && v.p[s][d]) out.p[s][d] = v.p[s][d].map(sh); }); });
   // Råden bygger på den sammanvägda.
   const byDay = {}, w = st.wx || {}; let noWx = !w.at;
   Object.keys(out.known).forEach(function (d) { byDay[d] = { h: out.known[d], g: false, lead: 0 }; });
@@ -2180,18 +2210,18 @@ function fc3View_(H, pc, now) {
   const next = ' Nytt försök ' + (w.next > now ? 'kl. ' + fmtWhen_(w.next) : 'inom 5 minuter') + '.';
   if (noWx || v.why.m2 === 'väderprognos saknas') out.wxNote = 'Väderprognos saknas' + (w.at ? ' för en del av dygnen' : ' – gissningen är bara ett snitt av tidigare dygn') + (w.err ? ' (' + w.err + ')' : '') + '.' + next;
   else if (w.err && now - w.at > 6 * HOUR_) out.wxNote = w.err + ' – väder från ' + fmtWhen_(w.at) + ' används.' + next;   // ett enstaka nekat anrop syns inte
-  if (st.ot && st.ot.err && v.why.m3) out.openErr = st.ot.err;
+  if (st.ot && st.ot.err && (v.why.m3 || v.why.m4)) out.openErr = st.ot.err;
   return out;
 }
 
 /** Historiken för graferna: hämtas först när någon bläddrar bakåt. Verkligt pris och låsta gissningar per dygn. */
 function fc3History_(H, now) {
-  const P = unpackPx_(getBig_('f3p_SE3', null)), G = getBig_('f3g_SE3', {}), today = dayKey_(now), out = { days: {} };
+  const P = unpackPx_(getBig_('f3p_SE3', null)), G = getBig_('f3g_SE3', {}), C = getBig_('f3c_SE3', { g: {} }), today = dayKey_(now), out = { days: {} };
   const sh = function (o) { return Math.round(shownPrice_(H, o)); };
   for (let i = -1; i <= F3_LOCK_DAYS_; i++) {
     const d = dayAdd_(today, -i), g = G[d]; if (!P[d]) continue;
     out.days[d] = { a: P[d].map(sh) };
-    if (g) out.days[d].g = [g[0], g[1]].concat(g.slice(2).map(function (a) { return a ? a.map(sh) : 0; }));
+    if (g) out.days[d].g = [g[0], g[1]].concat(g.slice(2, 6).concat([C.g[d] || 0]).map(function (a) { return a ? a.map(sh) : 0; }));
   }
   return out;
 }
@@ -2581,6 +2611,710 @@ function testMail_() {
   return to.join(', ');
 }
 
+/*BOX<*/
+/* ============================================================
+ *  Svarta lådan (2.9.0) – iakttar och räknar. Styr ALDRIG pumpen.
+ * ============================================================
+ * Räknedelen: rena funktioner utan lagring och nätanrop.
+ *
+ * Husmodell med två delar, luft (Ta) och stomme (Tm):
+ *   Ca·dTa/dt = Ham·(Tm − Ta) + UA·(Ute − Ta) + Qi + As·sol + Q      Cm·dTm/dt = Ham·(Ta − Tm)
+ *   Q = kp·(inställd + b − Ta), mellan 0 och pumpens fulla effekt. Pumpen följer en ny inställning efter tr timmar.
+ * Enheter: kW, kWh/grad, timmar, sol i kW/m². */
+const BX_KEYS_ = ['ua', 'ca', 'cm', 'ham', 'as', 'kp', 'qi', 'b', 'qe', 'tr'];
+// Ett typiskt hus och hur långt därifrån det är rimligt att hamna (de sex första i procent, qi i kW och b i grader).
+const BX_TYP_ = { ua: 0.12, ca: 1.1, cm: 5, ham: 0.65, as: 1, kp: 1.5, qi: 0.35, b: 0.3, qe: 0.1, tr: 0.15 };
+const BX_SD_ = { ua: 0.4, ca: 0.15, cm: 0.5, ham: 0.2, as: 0.7, kp: 0.5, qi: 0.12, b: 0.5, qe: 0.15, tr: 0.1 };
+const BX_LIM_ = { ua: [0.03, 0.5], ca: [0.3, 5], cm: [1, 30], ham: [0.1, 3], as: [0.05, 8], kp: [0.2, 8], qi: [0, 1.2], b: [-3, 3], qe: [-0.3, 1], tr: [0, 0.8] };
+const BX_SUB_ = 12;              // steg per timme i modellen
+const BX_LEVELS_ = 6;            // läge 0–5
+const BX_RATE_ = 0.5;            // inställd temperatur höjs högst så här mycket per timme
+
+/** Pumpar: full värmeeffekt [ute, kW] och el vid full effekt. COP vid samma andel av full effekt är lika för båda (antaget för Gree).
+ * Punkterna är databladets för FH35. Vid −15 och −25 finns bara full effekt: delvärdena följer då samma kurvform (antaget).
+ * Uppmätt förbrukning kan ersätta databladet: lägg en egen lista med samma form i cfg.curve. */
+const BX_COP_ = [   // [ute, COP vid 30 % (antaget 15 % bättre än mellanpunkten), andel mellanpunkt, COP där, COP vid full effekt]
+  [-25, 2.76, 0.575, 2.4, 1.706], [-15, 3.45, 0.575, 3.0, 2.162], [-8, 3.674, 0.575, 3.194, 2.105], [8, 4.842, 0.65, 4.211, 2.674]];
+const BX_PUMPS_ = {
+  fh35: { name: 'Mitsubishi FH35', full: [[-25, 2.9], [-15, 4.0], [-8, 4.0], [8, 6.15]] },
+  gree35: { name: 'Gree Amber 35', full: [[-25, 3.9], [-18, 4.2], [7, 7.2]] }
+};
+function bxLerp_(tab, x, c) {
+  if (x <= tab[0][0]) return tab[0][c];
+  for (let i = 1; i < tab.length; i++) if (x <= tab[i][0]) { const a = tab[i - 1], b = tab[i]; return a[c] + (b[c] - a[c]) * (x - a[0]) / (b[0] - a[0]); }
+  return tab[tab.length - 1][c];
+}
+/** Elkurvan vid en utetemperatur: [[värme kW, el kW] ×3], räta linjer emellan. */
+function bxCurve_(pump, to) {
+  const P = BX_PUMPS_[pump] || BX_PUMPS_.fh35, full = bxLerp_(P.full, to, 1), C = P.curve || BX_COP_, fm = bxLerp_(C, to, 2);
+  return [[0.3 * full, 0.3 * full / bxLerp_(C, to, 1)], [fm * full, fm * full / bxLerp_(C, to, 3)], [full, full / bxLerp_(C, to, 4)]];
+}
+function bxEl_(cv, q) {
+  let a = [0, 0];
+  for (let i = 0; i < 3; i++) { const b = cv[i]; if (q <= b[0] || i === 2) return a[1] + (b[1] - a[1]) * (q - a[0]) / (b[0] - a[0]); a = b; }
+  return 0;
+}
+
+/** En timme. x = [Ta, Tm], u = { to, so (kW/m²), set, on (andel), qm (full effekt), ev (1 = kväll 16–22, då qe läggs till), ps (inställd timmen före) }. Returnerar [Ta, Tm, medel Ta, medel Q, el].
+ * Elen (när u.cv, elkurvan, är med) räknas i varje steg: korta stunder på full effekt drar mer än timmens medeleffekt visar. */
+function bxStep_(p, x, u) {
+  const dt = 1 / BX_SUB_, ga = dt / p.ca, gm = dt / p.cm, on = u.on === undefined ? 1 : u.on, k = p.kp * on, qm = u.qm * on;
+  let a = x[0], m = x[1], sa = 0, sq = 0, se = 0;
+  const f = p.ua * u.to + p.qi + (u.ev ? p.qe || 0 : 0) + p.as * u.so, gg = p.ham + p.ua, sb = u.set + p.b, sl = (p.tr || 0) * BX_SUB_, sd = u.ps === undefined || u.ps === null ? 0 : u.ps - u.set;
+  for (let i = 0; i < BX_SUB_; i++) {
+    // Stommen löses ut först (implicit), sedan luften med pumpen inräknad.
+    const mk = 1 / (1 + gm * p.ham), mh = gm * p.ham * mk, d = 1 + ga * (gg - p.ham * mh), r = a + ga * (f + p.ham * m * mk);
+    let q = 0, n = r / d;
+    const s = sd && sl > i ? sb + sd * Math.min(1, sl - i) : sb;
+    if (k > 0 && s > n) { n = (r + ga * k * s) / (d + ga * k); q = k * (s - n); if (q > qm) { q = qm; n = (r + ga * qm) / d; } }
+    m = m * mk + mh * n; a = n; sa += n; sq += q; if (u.cv) se += bxEl_(u.cv, q);
+  }
+  return [a, m, sa / BX_SUB_, sq / BX_SUB_, se / BX_SUB_];
+}
+
+/** Luft och stomme i jämvikt vid en temperatur (startläge). Stommen är något svalare än luften bara under förlopp. */
+function bxStart_(t) { return [t, t]; }
+
+/** Följer mätningarna med ett Kalmanfilter. rows: [{ t (medel inne eller null), to, so, set, on, qm, skip }].
+ * Returnerar { ll, n, xs: tillstånd efter varje timme, ks: tillägg [luft, stomme] som gjorde att modellen följde huset, e, s, q }. */
+const BX_QA_ = 0.02, BX_QM_ = 0.0004, BX_R_ = 0.006;   // brus per timme: luft, stomme, mätning (grader²)
+function bxFilter_(p, rows, x0, opt) {
+  opt = opt || {};
+  const out = { ll: 0, n: 0, xs: [], ks: [], e: [], s: [], q: [], y: [], el: [] };
+  let x = null, P = [0.25, 0, 1.5];
+  if (x0) { x = x0.slice(0, 2); if (x0[2]) P = x0[2].slice(); }
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!x) { const f = rows.slice(i).filter(function (z) { return z.t !== null; })[0]; if (!f) break; x = bxStart_(f.t); }
+    const y = bxStep_(p, x, r), h = 0.2, ya = bxStep_(p, [x[0] + h, x[1]], r), ym = bxStep_(p, [x[0], x[1] + h], r);
+    const F00 = (ya[0] - y[0]) / h, F10 = (ya[1] - y[1]) / h, H0 = (ya[2] - y[2]) / h, F01 = (ym[0] - y[0]) / h, F11 = (ym[1] - y[1]) / h, H1 = (ym[2] - y[2]) / h;
+    const big = r.skip ? 25 : 1, qa = BX_QA_ * big, qm = BX_QM_ * big;   // timmar som pumpen inte kan förklara: följ mätningen, lär inget
+    const a = P[0], b = P[1], c = P[2];
+    let p00 = F00 * F00 * a + 2 * F00 * F01 * b + F01 * F01 * c + qa, p01 = F00 * F10 * a + (F00 * F11 + F01 * F10) * b + F01 * F11 * c, p11 = F10 * F10 * a + 2 * F10 * F11 * b + F11 * F11 * c + qm;
+    let e = null, S = 0, k0 = 0, k1 = 0;
+    if (r.t !== null) {
+      S = H0 * H0 * a + 2 * H0 * H1 * b + H1 * H1 * c + qa / 3 + BX_R_;
+      const c0 = F00 * (a * H0 + b * H1) + F01 * (b * H0 + c * H1) + qa / 2, c1 = F10 * (a * H0 + b * H1) + F11 * (b * H0 + c * H1);
+      e = r.t - y[2]; k0 = c0 / S * e; k1 = c1 / S * e;
+      p00 -= c0 * c0 / S; p01 -= c0 * c1 / S; p11 -= c1 * c1 / S;
+      if (!r.skip && i >= (opt.warm || 0)) { out.ll += Math.min(9, e * e / S) + Math.log(S); out.n++; }
+    }
+    P = [p00, p01, p11]; x = [y[0] + k0, y[1] + k1];
+    out.xs.push(x.concat([P])); out.ks.push([k0, k1]); out.e.push(e); out.s.push(S); out.q.push(y[3]); out.y.push(y[2]); out.el.push(y[4]);
+  }
+  return out;
+}
+
+function bxVec_(p) { return BX_KEYS_.map(function (k, i) { return i < 6 ? Math.log(p[k] / BX_TYP_[k]) / BX_SD_[k] : (p[k] - BX_TYP_[k]) / BX_SD_[k]; }); }
+function bxPar_(v) {
+  const p = {};
+  BX_KEYS_.forEach(function (k, i) { const y = i < 6 ? BX_TYP_[k] * Math.exp(v[i] * BX_SD_[k]) : BX_TYP_[k] + v[i] * BX_SD_[k]; p[k] = Math.min(BX_LIM_[k][1], Math.max(BX_LIM_[k][0], y)); });
+  return p;
+}
+
+/** Vilka timmar hoppas över, och varför. Ändrar rows[i].skip. Rimliga avvikelser är kvar. */
+const BX_WHY_ = { off: 'Pumpen var av', away: 'Borta eller Av', gone: 'Mätning saknas (Sensibo offline)', wx: 'Väder saknas', hot: 'Varmare än pumpen kan förklara (eldning, många hemma)', cold: 'Kallare än pumpen kan förklara (vädring)' };
+function bxSkip_(p, rows, x0) {
+  rows.forEach(function (r) { r.skip = r.fix || ''; });
+  // Passar modellen inte alls ännu ska det inte räknas som eldning eller vädring: gränsen följer det vanliga felet.
+  const ab = bxFilter_(p, rows, x0).e.filter(function (e, i) { return e !== null && !rows[i].skip; }).map(Math.abs).sort(function (a, b) { return a - b; }), med = ab.length ? ab[ab.length >> 1] : 0;
+  for (let it = 0; it < 3; it++) {
+    const f = bxFilter_(p, rows, x0); let ch = 0;
+    f.e.forEach(function (e, i) {
+      if (e === null || rows[i].skip) return;
+      const lim = Math.max(0.45, 5 * med);
+      if (Math.abs(e) > lim) {
+        const why = e > 0 ? 'hot' : 'cold'; ch++;
+        // Felet pågår oftast några timmar: även timmen före och efter om de drar åt samma håll.
+        [-1, 0, 1, 2].forEach(function (d) { const r = rows[i + d], g = f.e[i + d]; if (r && !r.skip && (d === 0 || (g !== null && g !== undefined && g * e > 0 && Math.abs(g) > 0.15))) r.skip = why; });
+      }
+    });
+    if (!ch) break;
+  }
+  return rows;
+}
+
+/** Lär sig husets värden: minsta fel på mätningarna, med ett typiskt hus som utgångspunkt. Gauss-Newton på sannolikheten. */
+function bxLearn_(rows, p0, maxMs) {
+  const t0 = Date.now(), K = BX_KEYS_.length, W = 0.35;   // W: timmarna hänger ihop, så de väger mindre än om de vore oberoende
+  let v = bxVec_(p0 || BX_TYP_), lam = 0.1;
+  const res = function (w) {   // standardiserade fel, följt av avståndet till det typiska huset
+    const f = bxFilter_(bxPar_(w), rows, null, { warm: 6 }), r = [];
+    for (let i = 6; i < rows.length; i++) { const e = f.e[i]; if (e === null || e === undefined || rows[i].skip) { r.push(0); continue; } const z = e / Math.sqrt(f.s[i]); r.push(Math.sqrt(W) * (Math.abs(z) < 2 ? z : (z < 0 ? -1 : 1) * Math.sqrt(4 * Math.abs(z) - 4))); }
+    return r.concat(w);
+  };
+  const ss = function (r) { let s = 0; for (let i = 0; i < r.length; i++) s += r[i] * r[i]; return s; };
+  for (let round = 0; round < 3; round++) {
+    if (round) bxSkip_(bxPar_(v), rows); else rows.forEach(function (r) { r.skip = r.fix || ''; });
+    let r = res(v), c = ss(r);
+    for (let it = 0; it < 12; it++) {
+      if (maxMs && Date.now() - t0 > maxMs) return bxPar_(v);
+      const J = []; for (let k = 0; k < K; k++) { const w = v.slice(); w[k] += 0.05; const q = res(w); J.push(q.map(function (y, i) { return (y - r[i]) / 0.05; })); }
+      const G = J.map(function (a) { return J.map(function (b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }); }), g = J.map(function (a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * r[i]; return s; });
+      let ok = false, gain = 0;
+      for (let t = 0; t < 6 && !ok; t++) {
+        const A = G.map(function (row, i) { return row.map(function (y, j) { return i === j ? y * (1 + lam) : y; }); }), d = bxSolve_(A, g.map(function (y) { return -y; }));
+        const w = v.map(function (y, i) { return Math.max(-4, Math.min(4, y + Math.max(-1, Math.min(1, d[i])))); }), q = res(w), cn = ss(q);
+        if (cn < c) { gain = c - cn; v = w; r = q; c = cn; ok = true; lam = Math.max(1e-4, lam / 5); } else lam = Math.min(1e4, lam * 4);
+      }
+      if (!ok || gain < 0.02) break;
+    }
+  }
+  return bxPar_(v);
+}
+function bxSolve_(A, b) {
+  const n = b.length, M = A.map(function (r, i) { return r.concat([b[i]]); });
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let i = c + 1; i < n; i++) if (Math.abs(M[i][c]) > Math.abs(M[p][c])) p = i;
+    const t = M[c]; M[c] = M[p]; M[p] = t; const d = M[c][c] || 1e-12;
+    for (let i = 0; i < n; i++) if (i !== c) { const f = M[i][c] / d; if (f) for (let j = c; j <= n; j++) M[i][j] -= f * M[c][j]; }
+  }
+  return M.map(function (r, i) { return r[n] / (r[i] || 1e-12); });
+}
+
+/** Fel när modellen gissar 12 timmar fram från rad from till slutet: [summa fel², antal]. Fönster med överhoppade timmar räknas inte. */
+function bxErr12_(p, rows, from) {
+  const f = bxFilter_(p, rows); let s = 0, n = 0;
+  for (let i = Math.max(12, from); i < rows.length; i += 1) {
+    const a = i - 12; if (rows[i].t === null || !f.xs[a]) continue;
+    let ok = true, x = f.xs[a], y = null; for (let j = a + 1; j <= i && ok; j++) { if (rows[j].skip || rows[j].t === null) ok = false; else { y = bxStep_(p, x, rows[j]); x = y; } }
+    if (ok) { s += (y[2] - rows[i].t) * (y[2] - rows[i].t); n++; }
+  }
+  return [s, n];
+}
+
+/* ---------- Billigaste planen: ett linjärt program ---------- */
+
+/** min c·x, A·x ≤ b, 0 ≤ x ≤ u. Rader med b < 0 måste ha en egen straffvariabel pen[i] (koefficient −1). Simplex med övre gränser. */
+function bxLp_(c, A, b, u, pen) {
+  const m = A.length, n = c.length, T = [], B = [], N = n + m, ub = u.slice(), flip = [], z = [];
+  for (let i = 0; i < m; i++) { const r = new Float64Array(N + 1); for (let j = 0; j < n; j++) r[j] = A[i][j]; r[n + i] = 1; r[N] = b[i]; T.push(r); ub.push(Infinity); B.push(n + i); }
+  for (let j = 0; j < N; j++) { flip.push(false); z.push(j < n ? c[j] : 0); } z.push(0);
+  const zr = Float64Array.from(z);
+  const pivot = function (r, j) {
+    const R = T[r], p = R[j]; for (let k = 0; k <= N; k++) R[k] /= p;
+    for (let i = 0; i < m; i++) if (i !== r) { const q = T[i], f = q[j]; if (f > 1e-12 || f < -1e-12) { for (let k = 0; k <= N; k++) q[k] -= f * R[k]; q[j] = 0; } }
+    const f = zr[j]; if (f) { for (let k = 0; k <= N; k++) zr[k] -= f * R[k]; zr[j] = 0; } B[r] = j;
+  };
+  for (let i = 0; i < m; i++) if (b[i] < 0) pivot(i, pen[i]);
+  let it = 0;
+  for (; it < 4000; it++) {
+    let j = -1, best = -1e-7; const bland = it > 2000;
+    for (let k = 0; k < N; k++) if (zr[k] < best) { j = k; if (bland) break; best = zr[k]; }
+    if (j < 0) break;
+    let t = ub[j], r = -1, up = false;
+    for (let i = 0; i < m; i++) { const a = T[i][j]; if (a > 1e-9) { const q = Math.max(0, T[i][N]) / a; if (q < t - 1e-12) { t = q; r = i; up = false; } } else if (a < -1e-9 && ub[B[i]] < Infinity) { const q = Math.max(0, ub[B[i]] - T[i][N]) / -a; if (q < t - 1e-12) { t = q; r = i; up = true; } } }
+    if (t === Infinity) return null;
+    if (r < 0) {   // variabeln går till sin övre gräns: byt till u − x
+      for (let i = 0; i < m; i++) { T[i][N] -= T[i][j] * ub[j]; T[i][j] = -T[i][j]; } zr[N] -= zr[j] * ub[j]; zr[j] = -zr[j]; flip[j] = !flip[j]; continue;
+    }
+    if (up) { const w = B[r], R = T[r]; for (let k = 0; k <= N; k++) R[k] = -R[k]; R[N] += ub[w]; R[w] = 1; flip[w] = !flip[w]; }
+    pivot(r, j);
+  }
+  const x = new Array(N).fill(0); for (let i = 0; i < m; i++) x[B[i]] = T[i][N];
+  for (let j = 0; j < N; j++) if (flip[j]) x[j] = ub[j] - x[j];
+  return { x: x.slice(0, n), it: it };
+}
+
+/** Billigaste sättet att värma. o: { x: [Ta, Tm], s0: inställd nu, hrs: [{ to, so, pr (kr/kWh), lo, hi, own }], base, debt (gradtimmar), first (timmar tills nästa plan), pump }.
+ * Returnerar { set: [inställd per timme], t: [väntad innetemp], q: [värme kW], kr } */
+function bxPlan_(p, o) {
+  const N = o.hrs.length, P0 = Object.assign({}, p, { kp: 0 });
+  // Fri rörelse (utan pump) och svaret på 1 kW i en timme.
+  const c = [], G = [], E = []; let x = o.x.slice(0, 2);
+  o.hrs.forEach(function (h) { const y = bxStep_(P0, x, { to: h.to, so: h.so, ev: h.ev, set: 0, on: 0, qm: 0 }); c.push(y[2]); x = y; });
+  const zero = Object.assign({}, P0, { qi: 0, qe: 0 }); let y = bxStep_(Object.assign({}, zero, { qi: 1 }), [0, 0], { to: 0, so: 0, set: 0, on: 0, qm: 0 });
+  for (let k = 0; k < N; k++) { G.push(y[2]); E.push([y[0], y[1]]); y = bxStep_(zero, y, { to: 0, so: 0, set: 0, on: 0, qm: 0 }); }
+  const cv = o.hrs.map(function (h) { return bxCurve_(o.pump, h.to); }), pr = o.hrs.map(function (h) { return Math.max(0.01, h.pr); });
+  // Värdet av värme som är kvar när planen slutar: vad det kostar att värma samma mängd ett vanligt dygn, minus det som läcker ut.
+  const last = o.hrs.slice(-24), mp = last.reduce(function (s, h) { return s + Math.max(0.01, h.pr); }, 0) / last.length, mt = last.reduce(function (s, h) { return s + h.to; }, 0) / last.length;
+  const need = Math.max(0.3, p.ua * (o.base - mt) - p.qi), cm = bxCurve_(o.pump, mt), v = mp * (bxEl_(cm, Math.min(cm[2][0], need + 0.1)) - bxEl_(cm, Math.min(cm[2][0], need + 0.1) - 0.1)) / 0.1 * Math.max(0.5, 1 - 8 * p.ua / (p.ca + p.cm));   // står i snitt 8 timmar innan den används
+  const nQ = 3 * N, C = [], U = [], iL = nQ, iH = nQ + N, iR = nQ + 2 * N, iA = nQ + 3 * N, n = iA + 2;
+  for (let t = 0; t < N; t++) {
+    let a = [0, 0]; const end = -v * (p.ca * E[N - 1 - t][0] + p.cm * E[N - 1 - t][1]);
+    for (let i = 0; i < 3; i++) { const w = cv[t][i][0] - a[0]; C.push(pr[t] * (cv[t][i][1] - a[1]) / w + end); U.push(w); a = cv[t][i]; }
+  }
+  for (let t = 0; t < N; t++) { C.push(30); U.push(Infinity); } for (let t = 0; t < N; t++) { C.push(30); U.push(Infinity); } for (let t = 0; t < N; t++) { C.push(8); U.push(Infinity); } C.push(30, 30); U.push(Infinity, Infinity);
+  const A = [], b = [], pen = [], row = function (f, rhs, ip) { const r = new Array(n).fill(0); for (let k = 0; k < N; k++) { const g = f(k); r[3 * k] = r[3 * k + 1] = r[3 * k + 2] = g; } r[ip] = -1; A.push(r); b.push(rhs); pen.push(ip); };
+  for (let t = 0; t < N; t++) {
+    row(function (k) { return k > t ? 0 : -G[t - k]; }, c[t] - o.hrs[t].lo, iL + t);
+    row(function (k) { return k > t ? 0 : G[t - k]; }, o.hrs[t].hi - c[t], iH + t);
+    // inställd = Ta − b + Q/kp, får stiga högst 0,5 grad i timmen
+    row(function (k) { return (k > t ? 0 : G[t - k]) - (k > t - 1 ? 0 : G[t - 1 - k]) + (k === t ? 1 / p.kp : k === t - 1 ? -1 / p.kp : 0); }, BX_RATE_ - c[t] + (t ? c[t - 1] : o.s0 + p.b), iR + t);
+  }
+  // Snittet utan egna gränser: minst inställd temperatur, både fram till nästa plan och över hela planen.
+  [Math.min(N, o.first || N), N].forEach(function (M, q) {
+    const use = []; for (let t = 0; t < M; t++) if (!o.hrs[t].own) use.push(t);
+    const rhs = use.reduce(function (s, t) { return s + c[t]; }, 0) - o.base * use.length - (o.debt || 0);
+    row(function (k) { let s = 0; use.forEach(function (t) { if (t >= k) s -= G[t - k]; }); return s; }, rhs, iA + q);
+  });
+  const sol = bxLp_(C, A, b, U, pen); if (!sol) return null;
+  const Q = [], T = [], set = []; let kr = 0;
+  for (let t = 0; t < N; t++) { const q = sol.x[3 * t] + sol.x[3 * t + 1] + sol.x[3 * t + 2]; Q.push(q); let s = c[t]; for (let k = 0; k <= t; k++) s += G[t - k] * Q[k]; T.push(s); set.push(s - p.b + q / p.kp); kr += pr[t] * bxEl_(cv[t], q); }
+  return { set: set, t: T, q: Q, kr: kr, it: sol.it };
+}
+
+/* ---------- Lagring av historiken ----------
+ * Ligger i användarens egna egenskaper (getUserProperties, egna 500 kB). Ser sidan inte samma data som triggern flyttas allt till Script Properties.
+ *   hb_<hus>_n         pågående timme, timmar som inte flyttats till månaden än, tryck på Jag fryser/svettas
+ *   hb_<hus>_yyyy-MM*  timvärden: inne (1/20°), ute (1/10°), sol (10 W/m²), inställt (1/10°), på (tiondelar), vad som styrde
+ *   hb_<hus>_yyyyy*    äldre säsonger som dygnsvärden     hb_<hus>_b*  det lådan lärt sig, tillstånd och låst plan     hb_<hus>_d*  jämförelsen per dygn
+ *   hb_wx*             väder för husens platser
+ * I Script Properties: bs_<hus> lådans inställningar, bl_<hus> plats från Sensibo, hb_mode, hb_ping. */
+const BX_CAP_USER_ = 440000, BX_CAP_SCRIPT_ = 90000;   // tecken; blir det fullt görs de äldsta månaderna om till dygnsvärden
+const BX_WX_MAX_ = 8, BX_WX_EVERY_ = 4 * HOUR_;
+const BX_KEEP_ = 45;             // så många dygn bakåt går det att bläddra i "Igår: du och den"
+const BX_LEARN_DAYS_ = 60;
+const BX_GEO_URL_ = 'https://geocoding-api.open-meteo.com/v1/search';
+const BX_SET_ = { lv: 2, own: [], pump: '', grid: 95, ort: '', loc: null, reset: 0 };
+let BX_ST_ = null;
+
+function bxStore_() {
+  if (BX_ST_) return BX_ST_;
+  if (props_().getProperty('hb_mode') === 's') return (BX_ST_ = props_());
+  return (BX_ST_ = PropertiesService.getUserProperties());
+}
+function bxPut_(key, obj) {
+  const S = bxStore_(), b = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(obj), 'text/plain')).getBytes()), set = {};
+  let old = null, n = 0; try { old = JSON.parse(S.getProperty(key) || 'null'); } catch (e) { /* skrivs om */ }
+  for (let i = 0; i < b.length; i += BIG_CHUNK_) set[key + '_' + (n++)] = b.slice(i, i + BIG_CHUNK_);
+  set[key] = JSON.stringify({ n: n, len: b.length });
+  S.setProperties(set);
+  for (let i = n; old && i < old.n; i++) S.deleteProperty(key + '_' + i);
+}
+/** Saknas nyckeln: def. Går den inte att läsa kastas ett fel, så att historiken aldrig skrivs över av misstag. */
+function bxGet_(key, def) {
+  for (let t = 0; t < 3; t++) {
+    const S = bxStore_(), v = S.getProperty(key); if (!v) return def;
+    try {
+      const m = JSON.parse(v); let b = ''; for (let i = 0; i < m.n; i++) b += S.getProperty(key + '_' + i) || '';
+      if (b.length === m.len) return JSON.parse(Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(b), 'application/x-gzip')).getDataAsString('UTF-8'));
+    } catch (e) { /* läses en gång till */ }
+    Utilities.sleep(250);
+  }
+  throw new Error('Sparad historik kunde inte läsas (' + key + ')');
+}
+function bxNow_(id) { const v = bxStore_().getProperty('hb_' + id + '_n'); try { return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+function bxNowPut_(id, n) { bxStore_().setProperty('hb_' + id + '_n', JSON.stringify(n)); }
+function bxDrop_(id) {
+  [props_(), PropertiesService.getUserProperties()].forEach(function (S) { const a = S.getProperties(); Object.keys(a).forEach(function (k) { if (k.indexOf('hb_' + id + '_') === 0) S.deleteProperty(k); }); });
+  ['bs_', 'bl_'].forEach(function (k) { props_().deleteProperty(k + id); });
+}
+
+/** Triggern lämnar ett märke. Ser sidan det inte i användarens egenskaper används Script Properties i stället. */
+function bxPing_(now) {
+  const p = props_(), mode = p.getProperty('hb_mode');
+  if (mode === 's') return;
+  let ok = true, U = null;
+  try { U = PropertiesService.getUserProperties(); if (mode !== 'w' && now - Number(p.getProperty('hb_ping') || 0) > 12 * HOUR_) { U.setProperty('hb_ping', String(now)); ok = U.getProperty('hb_ping') === String(now); if (ok) p.setProperty('hb_ping', String(now)); } } catch (e) { ok = false; }
+  if (ok && mode !== 'w') return;
+  try { const a = U ? U.getProperties() : {}, set = {}; let n = 0; Object.keys(a).forEach(function (k) { if (k.indexOf('hb_') === 0 && k !== 'hb_ping') { set[k] = a[k]; n++; } }); if (n) p.setProperties(set); } catch (e) { /* börjar om i Script Properties */ }
+  p.setProperty('hb_mode', 's'); BX_ST_ = null;
+}
+function bxSame_() {
+  const p = props_(), m = p.getProperty('hb_mode'); if (m === 's') return true; if (m === 'w') return false;
+  const a = Number(p.getProperty('hb_ping') || 0); let b = 0; try { b = Number(PropertiesService.getUserProperties().getProperty('hb_ping') || 0); } catch (e) { /* syns inte */ }
+  if (a && b < a) { p.setProperty('hb_mode', 'w'); return false; }
+  return true;
+}
+
+function bxSeason_(k) { const m = +k.slice(5, 7), y = +k.slice(0, 4); return m >= 9 ? y : m <= 5 ? y - 1 : 0; }   // 0 = sommar, sparas inte
+function bxSet_(H) {
+  const s = Object.assign({}, BX_SET_, getJson_('bs_' + H.id, {}));
+  if (!BX_PUMPS_[s.pump]) s.pump = /gree|amber/i.test(H.podName + ' ' + H.name) ? 'gree35' : 'fh35';
+  return s;
+}
+function bxBase_(H, pod) {   // inställd temperatur som lådan ska hålla i snitt
+  const ac = pod && pod.acState;
+  return H.mode === 'manual' && ac && ac.on && ac.targetTemperature ? Number(ac.targetTemperature) : Number(H.comfort) || 21;
+}
+function bxOwn_(s, hour) {
+  for (let i = 0; i < s.own.length; i++) { const o = s.own[i], inn = o[0] <= o[1] ? hour >= o[0] && hour < o[1] : hour >= o[0] || hour < o[1]; if (inn) return o; }
+  return null;
+}
+
+/* ---------- Mätningar: samma avläsning som styrningen just gjort, inga egna anrop till Sensibo ---------- */
+
+function bxSrc_(H, st, now) {
+  if (st.coldUntil > now) return st.coldDir === 'hot' ? 's' : 'f';
+  if (H.mode === 'manual') return 'm';
+  if (st.remoteSince && H.respectExternal) return 'r';
+  return { smart: 'e', away: 'b', off: 'a' }[H.mode] || '?';
+}
+/** En avläsning läggs till timmen. rows: [timme, inne·20, inställt·10, på·10, styrde, öre·10 exkl. moms] */
+function bxSample_(H, n, now) {
+  const h = Math.floor(now / HOUR_);
+  let pod = null; try { pod = JSON.parse(CacheService.getScriptCache().get('pod_' + H.podId) || 'null'); } catch (e) { /* ingen avläsning */ }
+  if (pod && now - pod.at > 6 * 60000) pod = null;
+  if (n.cur && n.cur.h !== h) { bxClose_(H, n); }
+  const c = n.cur = n.cur || { h: h, nT: 0, sT: 0, n: 0, on: 0, sS: 0, k: {} }, st = hstate_(H.id), src = bxSrc_(H, st, now);
+  if (pod) {
+    const ac = pod.acState || {}, heat = ac.on && ac.mode !== 'cool' && ac.mode !== 'fan' && ac.mode !== 'dry';
+    if (pod.alive && pod.temp !== null && pod.temp !== undefined) { c.nT++; c.sT += Number(pod.temp); }
+    c.n++; if (heat) { c.on++; c.sS += Number(ac.targetTemperature) || 0; }
+    c.k[src] = (c.k[src] || 0) + 1;
+  }
+  // Tryck på Jag fryser eller Jag svettas: innetemperaturen just då.
+  if (st.coldUntil > now && st.coldUntil > (n.lc || 0) + 60000) {
+    n.ev = (n.ev || []).concat(pod && pod.alive && pod.temp ? [[Math.round(now / 60000), st.coldDir === 'hot' ? 's' : 'f', Math.round(pod.temp * 10)]] : []).slice(-60);
+    n.lc = st.coldUntil;
+  }
+  return pod;
+}
+function bxClose_(H, n) {
+  const c = n.cur; n.cur = null; if (!c || !c.n || !bxSeason_(dayKey_(c.h * HOUR_))) return;
+  const pc = readPrices_(H.area), t = c.h * HOUR_, L = pc ? pc.list.filter(function (x) { return x[0] >= t && x[0] < t + HOUR_; }) : [];
+  // Jag fryser/svettas syns även om det bara gällde en del av timmen.
+  const k = c.k.f ? 'f' : c.k.s ? 's' : Object.keys(c.k).sort(function (a, b) { return c.k[b] - c.k[a]; })[0] || '?';
+  n.rows.push([c.h, c.nT ? Math.round(c.sT / c.nT * 20) : null, c.on ? Math.round(c.sS / c.on * 10) : null, Math.round(c.on / c.n * 10), k,
+    L.length ? Math.round(L.reduce(function (s, x) { return s + x[1]; }, 0) / L.length * 10) : null]);
+}
+/** Första gången: de 3 dygn som redan finns i Historik. Vad som styrde då sparades inte. */
+function bxImport_(H, now) {
+  const per = {}, cur = Math.floor(now / HOUR_);
+  getJson_('hh_' + H.id, []).forEach(function (x) { const h = Math.floor(x[0] / 60); if (h < cur && bxSeason_(dayKey_(h * HOUR_))) (per[h] = per[h] || []).push(x); });
+  return Object.keys(per).map(Number).sort(function (a, b) { return a - b; }).map(function (h) {
+    const a = per[h], T = a.filter(function (x) { return x[1] !== null; }), O = a.filter(function (x) { return x[2]; }), av = function (L, i) { return L.reduce(function (s, x) { return s + x[i]; }, 0) / L.length; };
+    return [h, T.length ? Math.round(av(T, 1) * 2) : null, O.length ? Math.round(av(O, 2)) : null, Math.round(O.length / a.length * 10), '?', null];
+  });
+}
+
+/* ---------- Månader och dygnsvärden ---------- */
+
+const BX_COL_ = ['t', 'u', 's', 'g', 'o'];
+function bxEnc_(a) { let p = 0; return a.map(function (v) { if (v === null || v === undefined) return ''; const d = v - p; p = v; return d; }).join(','); }
+function bxDec_(s, n) { let p = 0; const a = s.split(',').map(function (x) { if (x === '') return null; p += Number(x); return p; }); while (a.length < n) a.push(null); return a; }
+function bxMonth_(id, ym) {
+  const m = bxGet_('hb_' + id + '_' + ym, null), h0 = Math.round(localMid_(ym + '-01') / HOUR_), out = { h0: h0, n: m ? m.n : 0, k: m ? m.k : '' };
+  BX_COL_.forEach(function (c) { out[c] = m ? bxDec_(m[c], m.n) : []; }); return out;
+}
+function bxMonthPut_(id, ym, m) { const o = { n: m.n, k: m.k }; BX_COL_.forEach(function (c) { o[c] = bxEnc_(m[c]); }); bxPut_('hb_' + id + '_' + ym, o); }
+/** Lägger in timmar: [timme, inne·20, inställt·10, på·10, styrde, pris, ute·10, sol/10]. */
+function bxAdd_(id, rows) {
+  const by = {}; rows.forEach(function (r) { const k = dayKey_(r[0] * HOUR_).slice(0, 7); (by[k] = by[k] || []).push(r); });
+  Object.keys(by).forEach(function (ym) {
+    const m = bxMonth_(id, ym); let k = m.k.split('');
+    by[ym].forEach(function (r) { const i = r[0] - m.h0; while (m.n <= i) { BX_COL_.forEach(function (c) { m[c][m.n] = null; }); k[m.n] = '-'; m.n++; } m.t[i] = r[1]; m.g[i] = r[2]; m.o[i] = r[3]; k[i] = r[4]; m.u[i] = r[6]; m.s[i] = r[7]; });
+    m.k = k.join(''); bxMonthPut_(id, ym, m);
+  });
+}
+/** Timmar från dygnet a till och med b, alla timmar i följd. */
+function bxHours_(id, a, b) {
+  const out = []; if (a > b) return out; const M = {};
+  for (let d = a; d <= b; d = dayAdd_(d, 1)) {
+    const ym = d.slice(0, 7), m = M[ym] = M[ym] || bxMonth_(id, ym);
+    dayHours_(d).forEach(function (ms, j) { const h = Math.round(ms / HOUR_), i = h - m.h0, v = function (c, k) { const x = m[c][i]; return x === null || x === undefined ? null : x / k; }; out.push({ h: h, d: d, hh: hourOf_(ms), t: v('t', 20), to: v('u', 10), so: v('s', 100), set: v('g', 10), on: v('o', 10), k: m.k[i] || '-' }); });
+  }
+  return out;
+}
+/** Dygnsvärden: [inne medel·10, inne lägst·10, ute·10, sol kWh/m²·10, inställt·10, på %, styrde mest] */
+function bxDaily_(id, ym) {
+  const last = dayAdd_(dayAdd_(ym + '-28', 5).slice(0, 7) + '-01', -1), rows = bxHours_(id, ym + '-01', last), key = 'hb_' + id + '_y' + bxSeason_(ym + '-01'), Y = bxGet_(key, { d: {} }), per = {};
+  rows.forEach(function (r) { (per[r.d] = per[r.d] || []).push(r); });
+  Object.keys(per).forEach(function (d) {
+    const a = per[d], col = function (c) { return a.map(function (r) { return r[c]; }).filter(function (v) { return v !== null; }); }, mean = function (x) { return x.length ? x.reduce(function (s, v) { return s + v; }, 0) / x.length : null; }, q = function (v, k) { return v === null ? null : Math.round(v * k); };
+    const t = col('t'); if (!t.length) return; const cnt = {}; a.forEach(function (r) { if (r.k !== '-') cnt[r.k] = (cnt[r.k] || 0) + 1; });
+    Y.d[d] = [q(mean(t), 10), q(Math.min.apply(null, t), 10), q(mean(col('to')), 10), q(col('so').reduce(function (s, v) { return s + v; }, 0), 10), q(mean(col('set')), 10), q(mean(col('on')), 100), Object.keys(cnt).sort(function (x, y) { return cnt[y] - cnt[x]; })[0] || '?'];
+  });
+  bxPut_(key, Y);
+  const S = bxStore_(), k0 = 'hb_' + id + '_' + ym, m = JSON.parse(S.getProperty(k0)); S.deleteProperty(k0); for (let i = 0; i < m.n; i++) S.deleteProperty(k0 + '_' + i);
+}
+/** Den här och förra säsongen ligger kvar per timme. Äldre, och det som inte får plats, blir dygnsvärden. Returnerar storleken i tecken. */
+function bxTrim_(now) {
+  const cap = props_().getProperty('hb_mode') === 's' ? BX_CAP_SCRIPT_ : BX_CAP_USER_, today = dayKey_(now), s0 = (bxSeason_(today) || +today.slice(0, 4)) - 1;
+  for (let i = 0; i < 40; i++) {
+    const all = bxStore_().getProperties(), ks = Object.keys(all).filter(function (k) { return k.indexOf('hb_') === 0; }); let size = 0; ks.forEach(function (k) { size += k.length + all[k].length; });
+    const M = ks.map(function (k) { return /^hb_(h\d+)_(\d{4}-\d\d)$/.exec(k); }).filter(function (m) { return m && m[2] < dayAdd_(today, -BX_LEARN_DAYS_ - 5).slice(0, 7); }).sort(function (a, b) { return a[2] < b[2] ? -1 : 1; });
+    if (!M.length || (bxSeason_(M[0][2] + '-01') >= s0 && size < cap)) return size;
+    bxDaily_(M[0][1], M[0][2]);
+  }
+  return 0;
+}
+
+/* ---------- Plats och väder ---------- */
+
+function bxPlace_(H, s, now) {
+  if (s.loc) return s.loc;
+  const p = getJson_('bl_' + H.id, {}); if (p.pod === H.podId && (p.loc || now < p.next)) return p.loc || null;
+  let loc = null; try { const r = sensibo_('get', '/pods/' + encodeURIComponent(H.podId) + '?fields=location'), a = r && r.location && r.location.latLon; if (Array.isArray(a) && a.length === 2) loc = bxLoc_(a[0], a[1]); } catch (e) { /* nytt försök i morgon */ }
+  setJson_('bl_' + H.id, { pod: H.podId, loc: loc, next: now + 24 * HOUR_ });
+  return loc;
+}
+function bxLoc_(a, b) { a = Number(a); b = Number(b); return isFinite(a) && isFinite(b) && Math.abs(a) <= 90 && Math.abs(b) <= 180 && (a || b) ? [Math.round(a * 100) / 100, Math.round(b * 100) / 100] : null; }
+/** Ort eller "59,33 18,07" till plats. */
+function bxGeo_(ort) {
+  const m = /^\s*(-?\d{1,2}(?:[.,]\d+)?)\s*[;, ]\s*(-?\d{1,3}(?:[.,]\d+)?)\s*$/.exec(ort);
+  if (m) { const l = bxLoc_(m[1].replace(',', '.'), m[2].replace(',', '.')); if (l) return { loc: l, name: ort }; }
+  let j = null; try { const r = UrlFetchApp.fetch(BX_GEO_URL_ + '?name=' + encodeURIComponent(ort) + '&count=10&language=sv&format=json', { muteHttpExceptions: true }); if (r.getResponseCode() === 200) j = JSON.parse(r.getContentText('UTF-8')); } catch (e) { /* nedan */ }
+  if (!j) throw new Error('Kunde inte slå upp orten just nu. Försök igen om en stund, eller skriv koordinater, till exempel 59,33 18,07');
+  const L = Array.isArray(j.results) ? j.results : [], x = L.filter(function (q) { return q.country_code === 'SE'; })[0] || L[0], l = x && bxLoc_(x.latitude, x.longitude);
+  if (!l) throw new Error('Hittade ingen ort som heter ' + ort);
+  return { loc: l, name: String(x.name || ort).slice(0, 40) + (x.admin1 ? ', ' + String(x.admin1).slice(0, 40) : '') };
+}
+/** Ett anrop för alla hus, var 4:e timme och aldrig fler än 8 per dygn (även nekade räknas). */
+function bxWeather_(places, now) {
+  const w = bxGet_('hb_wx', { T: {}, S: {}, P: {} }), today = dayKey_(now), ids = Object.keys(places);
+  if (w.day !== today) { w.day = today; w.n = 0; }
+  const newP = ids.some(function (id) { return String(w.P[id]) !== String(places[id]); });
+  if (!ids.length || w.n >= BX_WX_MAX_ || (w.next && now < w.next && !(newP && !w.err))) return w;
+  w.n++;
+  try {
+    const r = UrlFetchApp.fetch(WEATHER_URL_ + '?latitude=' + ids.map(function (i) { return places[i][0]; }).join(',') + '&longitude=' + ids.map(function (i) { return places[i][1]; }).join(',') +
+      '&hourly=temperature_2m,shortwave_radiation&past_days=4&forecast_days=4&timeformat=unixtime&timezone=GMT', { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
+    if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo nekade anropet (för många anrop just nu)' : 'Open-Meteo svarade ' + r.getResponseCode());
+    let j = JSON.parse(r.getContentText()); if (!Array.isArray(j)) j = [j]; if (j.length !== ids.length) throw new Error('Open-Meteo gav ett oväntat svar');
+    const T = {}, S = {}; let h0 = 0;
+    j.forEach(function (x, i) {
+      const q = x && x.hourly; if (!q || !Array.isArray(q.time) || !Array.isArray(q.temperature_2m) || !Array.isArray(q.shortwave_radiation)) throw new Error('Open-Meteo gav ett oväntat svar');
+      h0 = Math.round(q.time[0] / 3600); const c = function (v, k, lo, hi) { return v === null || v === undefined || !isFinite(v) || v < lo || v > hi ? null : Math.round(v * k); };
+      T[ids[i]] = q.temperature_2m.map(function (v) { return c(v, 10, -60, 50); });
+      // Solvärdet gäller timmen före tidsstämpeln: flyttas så att det hör till rätt timme.
+      S[ids[i]] = q.time.map(function (t, k) { return c(q.shortwave_radiation[k + 1 < q.time.length ? k + 1 : k], 0.1, 0, 1500); });
+    });
+    w.T = T; w.S = S; w.P = {}; ids.forEach(function (i) { w.P[i] = places[i]; }); w.h0 = h0; w.at = now; w.err = ''; w.fails = 0; w.next = now + BX_WX_EVERY_;
+  } catch (e) { w.fails = (w.fails || 0) + 1; w.err = cleanErr_(e).slice(0, 160); w.next = now + ([15, 45, 120][w.fails - 1] || 240) * 60000; }
+  bxPut_('hb_wx', w); return w;
+}
+function bxWx_(w, id, h) { const i = h - w.h0, T = w.T[id], S = w.S[id]; return T && i >= 0 && i < T.length && T[i] !== null ? { to: T[i] / 10, so: (S[i] || 0) / 100 } : null; }
+
+/* ---------- Varje dygn: jämförelsen, sedan inlärningen ---------- */
+
+function bxRow_(r, pump) {   // timme → modellens rad
+  const off = r.set === null || !r.on, bad = r.t === null ? 'gone' : r.to === null ? 'wx' : r.k === 'b' || r.k === 'a' ? 'away' : off ? 'off' : '';
+  const to = r.to === null ? 5 : r.to;
+  return { t: r.to === null ? null : r.t, to: to, so: r.so || 0, set: off ? 5 : r.set, on: off ? 0 : r.on, qm: bxCurve_(pump, to)[2][0], ev: r.hh >= 16 && r.hh < 22 ? 1 : 0, fix: bad, h: r.h };
+}
+/** Timmar utan rad alls (appen stod still): pumpen antas stå kvar på det senast kända. */
+function bxRows_(list, pump) {
+  let last = null, ps = null;
+  return list.map(function (r) { if (r.k === '-' && last) r = Object.assign({}, r, { set: last.set, on: last.on }); else if (r.k !== '-') last = r; const x = bxRow_(r, pump); x.ps = ps; ps = x.on ? x.set : null; return x; });
+}
+function bxHeat_(p, x) { return p.ca * x[0] + p.cm * x[1]; }
+/** Inställd temperatur som håller basen i jämvikt (används när ingen plan finns för timmen). */
+function bxHold_(p, base, to, qm) { return base - p.b + Math.min(qm, Math.max(0, p.ua * (base - to) - p.qi)) / p.kp; }
+
+/** Räknar ett dygn två gånger: det jag gjorde och de låsta planerna. Samma väder, pris och störningar. B ändras, dygnets rad returneras. */
+function bxDay_(H, s, B, rows, price) {
+  const p = B.p, d = rows[0].d, R = bxRows_(rows, s.pump).map(function (r) { r.cv = bxCurve_(s.pump, r.to); return r; }), cnt = function (f) { return R.filter(function (r) { return r.fix === f; }).length; };
+  if (!B.x) { const f = R.filter(function (r) { return r.t !== null; })[0]; if (f) B.x = bxStart_(f.t).concat([[0.25, 0, 1.5]]); else return { d: d, c: 'Mätningar saknas' }; }
+  const x0 = B.x, F = bxFilter_(p, bxSkip_(p, R, x0), x0), me = { ore: 0, t: [], el: 0 }, lv = [], sk = R.map(function (r) { return r.skip ? { off: 'o', away: 'b', gone: 'g', wx: 'w', hot: 'h', cold: 'c' }[r.skip] : '.'; }).join('');
+  const pr = price.map(function (v) { return v === null ? null : v + s.grid; });
+  R.forEach(function (r, i) { const e = F.el[i]; me.el += e; me.ore += e * (pr[i] || 0); me.t.push(rows[i].t); });
+  let why = cnt('away') > 2 ? 'Borta eller Av' : cnt('gone') > 6 ? 'Mätning saknas' : cnt('wx') > 6 ? 'Väder saknas' : pr.some(function (v) { return v === null; }) ? 'Elpris saknas' : '';
+  if (!B.lv) why = why || 'Planen har inte börjat gälla än';
+  const end = F.xs[F.xs.length - 1], mp = pr.reduce(function (a, v) { return a + (v || 0); }, 0) / pr.length, mt = R.reduce(function (a, r) { return a + r.to; }, 0) / R.length, cm = bxCurve_(s.pump, mt), nd = Math.min(cm[2][0], Math.max(0.3, p.ua * (B.base - mt) - p.qi)), V = mp * bxEl_(cm, nd) / nd;
+  let miss = 0;
+  if (B.lv) B.lv = B.lv.map(function (L, l) {
+    let x = L.x, ore = 0, el = 0, debt = L.debt, ps = L.ps; const T = [], xs = x;
+    R.forEach(function (r, i) {
+      const own = bxOwn_(s, rows[i].hh), q = B.sch[r.h]; if (!q && !l) miss++;
+      const set = q ? q[l] / 10 : bxHold_(p, own ? Math.min(own[3], Math.max(own[2], B.base)) : B.base, r.to, r.qm), y = bxStep_(p, x, Object.assign({}, r, { set: set, ps: ps, on: 1 })), k = F.ks[i]; ps = set;
+      const e = y[4]; el += e; ore += e * (pr[i] || 0); T.push(y[2] + k[0] / 2); if (!own) debt += B.base - y[2] - k[0] / 2; x = [y[0] + k[0], y[1] + k[1]];
+    });
+    // Har huset mer eller mindre värme kvar än mitt vid dygnets slut räknas det med i dygnets kronor.
+    const left = (bxHeat_(p, end) - bxHeat_(p, x)) - (bxHeat_(p, x0) - bxHeat_(p, xs));
+    lv.push({ save: me.ore - ore - V * left, ore: ore, el: el, t: T });
+    return { x: x, ps: ps, debt: Math.max(-48, Math.min(24, debt)) };
+  });
+  B.x = [end[0], end[1], end[2]];
+  // Efter dygn som inte räknas för att jag var borta följer lådans hus mitt, annars jämförs ett varmt hus med ett kallt.
+  if (why === 'Borta eller Av' && B.lv) B.lv = B.lv.map(function () { return { x: [end[0], end[1]], debt: 0 }; });
+  Object.keys(B.sch).forEach(function (h) { if (+h <= rows[rows.length - 1].h) delete B.sch[h]; });
+  const q10 = function (a) { return a.map(function (v) { return v === null ? null : Math.round(v * 10); }); }, ok = me.t.filter(function (v) { return v !== null; }), mean = function (a) { return a.length ? a.reduce(function (z, v) { return z + v; }, 0) / a.length : null; }, r2 = function (v) { return v === null ? null : Math.round(v * 100) / 100; };
+  return { d: d, c: why, un: B.sure ? 0 : 1, np: miss, me: [Math.round(me.ore), r2(mean(ok)), ok.length ? r2(Math.min.apply(null, ok)) : null, r2(me.el)], lv: lv.map(function (L) { return [Math.round(L.save), r2(mean(L.t)), r2(Math.min.apply(null, L.t)), r2(L.el)]; }),
+    x: { t: q10(me.t), b: lv.map(function (L) { return q10(L.t); }), p: pr.map(function (v) { return v === null ? null : Math.round(v); }), k: sk } };
+}
+
+/** Inlärningen: senaste 60 dygnen. Felet 12 timmar fram mäts först på det nya dygnet, med värdena från natten före. */
+function bxTrain_(H, s, B, day) {
+  const from = [dayAdd_(day, -BX_LEARN_DAYS_ + 1), s.reset ? dayKey_(s.reset) : ''].sort()[1];
+  const H0 = bxHours_(H.id, from, day), h1 = s.reset ? Math.ceil(s.reset / HOUR_) : 0; let a = 0; while (a < H0.length && (H0[a].t === null || H0[a].h < h1)) a++;
+  const raw = H0.slice(a), R = bxRows_(raw, s.pump);
+  const good = {}; raw.forEach(function (r, i) { if (!R[i].fix) good[r.d] = (good[r.d] || 0) + 1; });
+  B.nd = Object.keys(good).filter(function (d) { return good[d] >= 12; }).length;
+  if (R.length < 24 || !B.nd) return;
+  const last = R.slice(-60); bxSkip_(B.p, last); const e = bxErr12_(B.p, last, last.length - 24); if (e[1]) B.err = (B.err || []).concat([[day, Math.round(e[0] * 1000) / 1000, e[1]]]).slice(-14);
+  B.p = bxLearn_(R, B.p, 40000); bxSkip_(B.p, R);
+  const n14 = R.length - 14 * 24, sk = {}, spans = []; let cur = null;
+  R.forEach(function (r, i) {
+    if (i < n14) return;
+    if (r.skip) { sk[r.skip] = (sk[r.skip] || 0) + 1; if (cur && cur[2] === r.skip && cur[0] + cur[1] === r.h) cur[1]++; else { cur = [r.h, 1, r.skip]; spans.push(cur); } } else cur = null;
+  });
+  B.sk = sk; B.spans = spans.slice(-12).reverse(); B.day = day;
+  const E = B.err || [], sum = E.reduce(function (z, x) { return [z[0] + x[1], z[1] + x[2]]; }, [0, 0]);
+  B.rms = sum[1] ? Math.round(Math.sqrt(sum[0] / sum[1]) * 100) / 100 : null; B.sure = B.nd >= 14 && B.rms !== null && B.rms <= 0.5;
+}
+
+/* ---------- Planen: en gång per dag när morgondagens pris är känt ---------- */
+
+function bxMakePlan_(H, s, B, n, w, pc, pod, now) {
+  const h0 = Math.floor(now / HOUR_) + 1, p = B.p, base = bxBase_(H, pod), grid = s.grid;
+  const by = {}; pc.list.forEach(function (x) { const h = Math.floor(x[0] / HOUR_), a = by[h] = by[h] || [0, 0]; a[0] += x[1]; a[1]++; });
+  const hrs = []; for (let h = h0; by[h]; h++) { const x = bxWx_(w, H.id, h); if (!x) break; const hh = hourOf_(h * HOUR_); hrs.push({ h: h, hh: hh, to: x.to, so: x.so, ev: hh >= 16 && hh < 22 ? 1 : 0, pr: (shownPrice_(H, by[h][0] / by[h][1]) + grid) / 100, own: bxOwn_(s, hh) }); }
+  if (hrs.length < 6) throw new Error('Väderprognosen räcker inte till planen');
+  B.base = base;
+  // Följ huset (och lådans hus) från senast räknade dygn fram till timmen då planen börjar.
+  const mid = n.rows.map(function (r) { const x = bxWx_(w, H.id, r[0]) || { to: null, so: 0 }; return { h: r[0], hh: hourOf_(r[0] * HOUR_), t: r[1] === null ? null : r[1] / 20, to: x.to, so: x.so, set: r[2] === null ? null : r[2] / 10, on: r[3] / 10, k: r[4] }; });
+  const T = [n.cur && n.cur.nT ? n.cur.sT / n.cur.nT : null].concat(mid.map(function (r) { return r.t; }).reverse()).filter(function (v) { return v !== null; }); if (!T.length && !B.x) throw new Error('Mätningar från Sensibo saknas');
+  const c = bxWx_(w, H.id, h0 - 1) || hrs[0], set = n.cur && n.cur.on ? n.cur.sS / n.cur.on : null;
+  mid.push({ h: h0 - 1, hh: hourOf_((h0 - 1) * HOUR_), t: n.cur && n.cur.nT ? n.cur.sT / n.cur.nT : null, to: c.to, so: c.so, set: set, on: set === null ? 0 : 1, k: 'e' });
+  const R = bxRows_(mid, s.pump), x0 = B.x || bxStart_(T[T.length - 1]).concat([[0.25, 0, 1.5]]), F = bxFilter_(p, bxSkip_(p, R, x0), x0), me = F.xs[F.xs.length - 1], first = !B.lv;
+  const P = { at: now, h0: h0, n: hrs.length, base: base, set: [], t: [], pr: hrs.map(function (h) { return Math.round(h.pr * 100); }), q: [], kr: [], to: hrs.map(function (h) { return Math.round(h.to * 10); }) };
+  const lv = [];
+  for (let l = 0; l < BX_LEVELS_; l++) {
+    let x = first ? [me[0], me[1]] : B.lv[l].x, debt = first ? 0 : B.lv[l].debt, s0 = null;
+    if (!first) R.forEach(function (r, i) { const q = B.sch[r.h], st = q ? q[l] / 10 : bxHold_(p, base, r.to, r.qm), y = bxStep_(p, x, Object.assign({}, r, { set: st, ps: s0, on: 1 })), k = F.ks[i]; if (!bxOwn_(s, mid[i].hh)) debt += base - y[2] - k[0] / 2; x = [y[0] + k[0], y[1] + k[1]]; s0 = st; });
+    if (s0 === null) s0 = set === null ? bxHold_(p, base, c.to, bxCurve_(s.pump, c.to)[2][0]) : set;
+    const r = bxPlan_(p, { x: x, s0: s0, base: base, debt: Math.max(-48, Math.min(24, debt)), first: 24, pump: s.pump, hrs: hrs.map(function (h) { return { to: h.to, so: h.so, ev: h.ev, pr: h.pr, own: h.own, lo: h.own ? h.own[2] : base - l, hi: h.own ? h.own[3] : base + l }; }) });
+    if (!r) throw new Error('Planen gick inte att räkna ut');
+    P.set.push(r.set.map(function (v) { return Math.round(v * 10); })); P.t.push(r.t.map(function (v) { return Math.round(v * 10); })); P.q.push(r.q.map(function (v) { return Math.round(v * 100); })); P.kr.push(Math.round(r.kr * 100) / 100);
+    lv.push(x);
+  }
+  // Låst: timmar som redan börjat rörs aldrig, bara timmar från h0 och framåt.
+  hrs.forEach(function (h, i) { B.sch[h.h] = P.set.map(function (a) { return a[i]; }); });
+  if (first) { B.lv0 = { h: h0, x: lv }; }
+  B.plan = P;
+}
+
+/** En mening om planen. */
+function bxWhy_(P, l, now) {
+  const q = P.q[l], N = P.n, cur = Math.floor(now / HOUR_), i0 = Math.max(0, cur - P.h0), mq = q.reduce(function (a, b) { return a + b; }, 0) / N, span = function (a, b) { const f = function (i) { return ('0' + hourOf_((P.h0 + i) * HOUR_)).slice(-2); }; return f(a) + '–' + f(b); };
+  const mp = P.pr.reduce(function (a, b) { return a + b; }, 0) / N; let best = null;
+  for (let i = i0; i < N; i++) { if (q[i] < mq * 1.25 || q[i] < 20) continue; let j = i, e = 0; while (j < N && q[j] >= mq * 1.25) { e += q[j] - mq; j++; } if (!best || e > best[2]) best = [i, j, e]; i = j; }
+  if (!best) return 'Håller jämn värme. Prisskillnaden är för liten för att det ska löna sig att flytta värmen.';
+  let dear = null; for (let i = best[1]; i < N; i++) { if (q[i] > mq * 0.8) continue; let j = i, e = 0; while (j < N && q[j] <= mq * 0.8) { e += P.pr[j] - mp; j++; } if (e > 0 && (!dear || e > dear[2])) dear = [i, j, e]; i = j; }
+  if (!dear) for (let i = best[1]; i < N; i++) { if (P.pr[i] < mp) continue; let j = i, e = 0; while (j < N && P.pr[j] >= mp) { e += P.pr[j] - mp; j++; } if (!dear || e > dear[2]) dear = [i, j, e]; i = j; }
+  const a = 'Värmer ' + span(best[0], best[1]);
+  return dear ? a + ' för att ' + span(dear[0], dear[1]) + ' är dyrt.' : a + ' när elen är billigast.';
+}
+
+/* ---------- Triggern ---------- */
+
+/** Körs allra sist, efter styrningen och prisgissningen. Läser, räknar och sparar. Skickar aldrig något till pumpen. */
+function boxTick_() {
+  withFcLock_(function () {
+    const now = Date.now(), today = dayKey_(now), on = !!bxSeason_(today);
+    bxPing_(now);
+    const hs = houses_().map(function (h) { return houseCfg_(h.id); }).filter(isConfigured_), N = {}; let heavy = false;
+    // 1) Mätningarna sparas alltid först, så att inget annat kan stå i vägen.
+    hs.forEach(function (H) {
+      const t0 = Date.now(), n = bxNow_(H.id) || { rows: on ? bxImport_(H, now) : [], ev: [], ms: 0 }, had = n.cur;
+      if (n.day !== today) { n.day = today; n.ms0 = n.ms || 0; n.ms = 0; }
+      const pod = on ? bxSample_(H, n, now) : null; if (!on && had) bxClose_(H, n);
+      N[H.id] = { n: n, pod: pod }; n.ms += Date.now() - t0; if (on || had || n.rows.length) bxNowPut_(H.id, n);
+    });
+    if (!on && !hs.some(function (H) { return N[H.id].n.rows.length; })) return;
+    const S = {}, places = {}; hs.forEach(function (H) { S[H.id] = bxSet_(H); const l = bxPlace_(H, S[H.id], now); if (l) places[H.id] = l; });
+    const w = bxWeather_(places, now);
+    // 2) Ett tyngre jobb per körning: nattens räkning eller dagens plan för ett hus. Högst 5 minuter per dygn för alla hus, så att allt tillsammans håller sig under 10.
+    hs.forEach(function (H) {
+      const s = S[H.id], n = N[H.id].n, t0 = Date.now(); if (heavy || n.ms > 300000 / hs.length) return;
+      try {
+        const past = n.rows.filter(function (r) { return dayKey_(r[0] * HOUR_) < today; });
+        if (past.length) heavy = bxNight_(H, s, n, w, past, today, places[H.id]);
+        else if (on) {
+          const pc = readPrices_(H.area);
+          if (H.pumpMode !== 'cool' && n.plan !== today && !(n.planNext > now) && hasTomorrow_(pc, now)) {
+            if (!places[H.id]) throw new Error('Platsen saknas');
+            if (!w.at || w.T[H.id] === undefined) throw new Error('Väderprognos saknas' + (w.err ? ' (' + w.err + ')' : ''));
+            const B = bxBox_(H, s); bxMakePlan_(H, s, B, n, w, pc, N[H.id].pod, now); bxPut_('hb_' + H.id + '_b', B); n.plan = today; heavy = true;
+          }
+        }
+        if (heavy) { n.err = ''; n.bad = 0; }
+      } catch (e) {
+        n.err = cleanErr_(e).slice(0, 200); n.planNext = now + 15 * 60000; heavy = true;
+        // Går en sparad del inte att läsa på två timmar börjar just den om, så att resten av historiken kan fortsätta.
+        const m = /kunde inte läsas \((hb_\w+(?:-\d\d)?)\)/.exec(n.err); n.bad = m ? (n.bad || 0) + 1 : 0; if (n.bad >= 24) { bxStore_().deleteProperty(m[1]); n.bad = 0; }
+      }
+      if (heavy) { n.ms += Date.now() - t0; bxNowPut_(H.id, n); }
+    });
+  });
+}
+function bxBox_(H, s) {
+  const B = bxGet_('hb_' + H.id + '_b', null) || { p: Object.assign({}, BX_TYP_), sch: {}, err: [], nd: 0 };
+  if ((B.reset || 0) !== (s.reset || 0)) { B.reset = s.reset; B.p = Object.assign({}, BX_TYP_); B.err = []; B.nd = 0; B.rms = null; B.sure = false; B.sk = {}; B.spans = []; B.day = ''; }
+  if (B.pump && B.pump !== s.pump) { B.err = []; B.sure = false; }
+  B.pump = s.pump; return B;
+}
+/** Äldsta färdiga dygnet flyttas till månaden, jämförs och används till inlärningen. Saknas vädret väntar det i upp till 3 dygn. */
+function bxNight_(H, s, n, w, past, today, place) {
+  const d = dayKey_(past[0][0] * HOUR_), rows = past.filter(function (r) { return dayKey_(r[0] * HOUR_) === d; }), hrs = dayHours_(d).map(function (ms) { return Math.round(ms / HOUR_); });
+  const wx = {}; hrs.forEach(function (h) { wx[h] = bxWx_(w, H.id, h); });
+  if (hrs.some(function (h) { return !wx[h]; }) && dayDiff_(d, today) <= 3) return false;
+  bxAdd_(H.id, rows.map(function (r) { const x = wx[r[0]]; return r.concat(x ? [Math.round(x.to * 10), Math.round(x.so * 100)] : [null, null]); }));
+  n.rows = n.rows.filter(function (r) { return dayKey_(r[0] * HOUR_) !== d; }); bxNowPut_(H.id, n);   // sparat i månaden: får inte läggas in två gånger om resten går fel
+  if (H.pumpMode === 'cool') return true;
+  const B = bxBox_(H, s); B.base = B.base || bxBase_(H, null);
+  if (B.last && dayDiff_(B.last, d) !== 1) { B.x = null; if (B.lv) B.gap = 1; }   // lucka på hela dygn: börja om från mätningen
+  if (B.lv0 && B.lv0.h <= hrs[0]) { B.lv = B.lv0.x.map(function (x) { return { x: x, debt: 0 }; }); B.lv0 = null; }
+  else if (B.lv0 && B.lv0.h <= hrs[hrs.length - 1]) B.lvSoon = 1;
+  const byH = {}; rows.forEach(function (r) { byH[r[0]] = r; });
+  const ph = getJson_('ph_' + H.area, { d: {} }).d[d], full = hrs.map(function (h) { const r = byH[h], x = wx[h]; return { h: h, d: d, hh: hourOf_(h * HOUR_), t: r && r[1] !== null ? r[1] / 20 : null, to: x ? x.to : null, so: x ? x.so : null, set: r && r[2] !== null ? r[2] / 10 : null, on: r ? r[3] / 10 : 0, k: r ? r[4] : '-' }; });
+  const price = full.map(function (r) { const q = byH[r.h], v = q && q[5] !== null ? q[5] / 10 : ph ? ph[r.hh] : null; return v === null || v === undefined ? null : shownPrice_(H, v); });
+  const rec = bxDay_(H, s, B, full, price); B.last = d;
+  if (B.gap && B.x && B.lv) { B.lv = B.lv.map(function () { return { x: [B.x[0], B.x[1]], debt: 0 }; }); rec.c = rec.c || 'Lucka i mätningarna'; delete B.gap; }
+  // Första dygnet med plan: lådans hus börjar där mitt är vid midnatt.
+  if (B.lvSoon && B.x) { B.lv = B.lv0.x.map(function () { return { x: [B.x[0], B.x[1]], debt: 0 }; }); B.lv0 = null; delete B.lvSoon; }
+  const D = bxGet_('hb_' + H.id + '_d', { d: [] }), cut = dayAdd_(d, -BX_KEEP_), s0 = (bxSeason_(d) || 9999) - 1;
+  D.d = D.d.filter(function (r) { return r.d !== d && bxSeason_(r.d) >= s0; }).concat([rec]); D.d.forEach(function (r) { if (r.d <= cut) delete r.x; });
+  bxPut_('hb_' + H.id + '_d', D);
+  // Är det flera dygn på kö (efter uppdateringen) räcker det att lära på det sista.
+  if (n.rows.every(function (r) { return dayKey_(r[0] * HOUR_) >= today; })) { bxTrain_(H, s, B, d); n.size = bxTrim_(Date.now()); }
+  bxPut_('hb_' + H.id + '_b', B);
+  return true;
+}
+
+/* ---------- Det som kortet visar, och inställningarna ---------- */
+
+function boxView_(H) {
+  const now = Date.now(), s = bxSet_(H), today = dayKey_(now), out = { set: { lv: s.lv, own: s.own, pump: s.pump, grid: s.grid, ort: s.ort }, pumps: Object.keys(BX_PUMPS_).map(function (k) { return [k, BX_PUMPS_[k].name]; }), notes: [], vat: H.vat, days: [] };
+  if (!bxSame_()) { out.notes.push('Historiken flyttas till en annan plats. Klart inom 5 minuter.'); return out; }
+  const n = bxNow_(H.id), pl = getJson_('bl_' + H.id, {}), placed = !!(s.loc || (pl.pod === H.podId && pl.loc));
+  out.place = s.loc ? s.ort : placed ? 'från Sensibo' : '';
+  if (H.pumpMode === 'cool') out.notes.push('Lådan räknar bara på värme. Pumpen är inställd på kyla.');
+  if (!bxSeason_(today)) out.notes.push('Vilar över sommaren. Historik sparas från 1 september till 31 maj.');
+  else if (!n) out.notes.push('Börjar samla mätningar inom 5 minuter.');
+  if (n && !placed) out.notes.push('Platsen saknas i Sensibo. Fyll i ort nedan, annars kan lådan inte räkna.');
+  const w = bxGet_('hb_wx', null); if (placed && w && w.err && now - (w.at || 0) > 6 * HOUR_) out.notes.push('Väder saknas just nu: ' + w.err + '. Nytt försök görs automatiskt.');
+  if (n && n.err && placed && !/saknas/.test(n.err)) out.notes.push('Senaste räkningen gick inte: ' + n.err + '. Nytt försök görs automatiskt.');
+  const D = bxGet_('hb_' + H.id + '_d', { d: [] }), B = bxGet_('hb_' + H.id + '_b', null);
+  out.days = D.d; out.saved = n ? { n: n.rows.length, size: n.size || 0 } : null; out.today = today;
+  // Hur många timmar som finns sparade och från vilket dygn.
+  const ks = Object.keys(bxStore_().getProperties()).map(function (k) { const m = new RegExp('^hb_' + H.id + '_(\\d{4}-\\d\\d)$').exec(k); return m ? m[1] : null; }).filter(Boolean).sort();
+  if (ks.length) { const m = bxMonth_(H.id, ks[0]); let i = 0; while (i < m.n && m.k[i] === '-') i++; out.since = dayKey_((m.h0 + i) * HOUR_); }
+  if (n) ['f', 's'].forEach(function (k) { const a = (n.ev || []).filter(function (e) { return e[1] === k; }).map(function (e) { return e[2]; }).sort(function (x, y) { return x - y; }); if (a.length) out[k === 'f' ? 'cold' : 'hot'] = [a[a.length >> 1] / 10, a.length]; });
+  out.base = bxBase_(H, null);
+  if (!B) return out;
+  out.base = B.base || out.base; out.nd = B.nd; out.rms = B.rms === undefined ? null : B.rms; out.sure = !!B.sure && (B.reset || 0) === (s.reset || 0); out.sk = B.sk || {}; out.spans = B.spans || []; out.why = BX_WHY_;
+  if (B.plan && B.plan.h0 + B.plan.n > now / HOUR_) { const P = B.plan; out.plan = { at: P.at, h0: P.h0, n: P.n, base: P.base, pr: P.pr, t: P.t, set: P.set, txt: P.t.map(function (q, l) { return bxWhy_(P, l, now); }) }; }
+  if (B.nd) {
+    const p = B.p, x = w && w.h0 ? bxWx_(w, H.id, Math.floor(now / HOUR_)) : null, to = x ? x.to : 0, cv = bxCurve_(s.pump, to), need = Math.max(0, p.ua * (out.base - to) - p.qi - p.qe / 4), hr = function (t0, on, stop) { let q = bxStart_(t0), i = 0; for (; i < 48 && !stop(q); i++) q = bxStep_(p, q, { to: on ? to : 0, so: 0, set: on ? 40 : 5, on: on ? 1 : 0, qm: on ? cv[2][0] : 0 }); return [i, q]; };
+    const c8 = (function () { let q = bxStart_(out.base); for (let i = 0; i < 8; i++) q = bxStep_(p, q, { to: 0, so: 0, set: 5, on: 0, qm: 0 }); return q[0]; })();
+    let up = null; { let q = bxStart_(out.base - 1), i = 0; for (; i < 48; i++) { const z = bxStep_(p, q, { to: to, so: 0, set: 40, on: 1, qm: cv[2][0] }); if (z[0] >= out.base) { up = i + (out.base - q[0]) / (z[0] - q[0]); break; } q = z; } }
+    out.facts = { to: Math.round(to * 10) / 10, wx: !!x, cool: Math.round((out.base - c8) * 10) / 10, up: up === null ? null : Math.round(up * 10) / 10, need: Math.round(need * 100) / 100, ua: Math.round(p.ua * 1000) / 1000, full: Math.round(cv[2][0] * 10) / 10, cop: need > 0.05 ? Math.round(Math.min(need, cv[2][0]) / bxEl_(cv, Math.min(need, cv[2][0])) * 10) / 10 : null, copFull: Math.round(cv[2][0] / cv[2][1] * 10) / 10 };
+  }
+  return out;
+}
+
+function saveBox_(H, p, user) {
+  const s = Object.assign({}, BX_SET_, getJson_('bs_' + H.id, {}));
+  if (p.lv !== undefined) s.lv = num_(p.lv, 0, BX_LEVELS_ - 1, 2, 1);
+  if (p.grid !== undefined) s.grid = num_(p.grid, 0, 500, 95, 10);
+  if (p.pump !== undefined) { if (!BX_PUMPS_[p.pump]) throw new Error('Okänd pump'); s.pump = p.pump; }
+  if (p.own !== undefined) {
+    if (!Array.isArray(p.own) || p.own.length > 3) throw new Error('Högst 3 tider med egna gränser');
+    s.own = p.own.map(function (o) {
+      const a = [num_(o[0], 0, 23, NaN, 1), num_(o[1], 0, 23, NaN, 1), num_(o[2], 8, 30, NaN, 2), num_(o[3], 8, 30, NaN, 2)];
+      if (a.some(function (v) { return !isFinite(v); })) throw new Error('Fyll i från, till, lägst och högst');
+      if (a[0] === a[1]) throw new Error('Från och till får inte vara samma klockslag'); if (a[2] >= a[3]) throw new Error('Lägst måste vara lägre än högst'); return a;
+    });
+  }
+  if (p.ort !== undefined) { const o = String(p.ort).trim().slice(0, 60); if (!o) { s.ort = ''; s.loc = null; } else if (o !== s.ort || !s.loc) { const g = bxGeo_(o); s.ort = g.name; s.loc = g.loc; } }
+  if (p.reset) { s.reset = Date.now(); log_('Svarta lådan: inlärningen börjar om', user.n); }
+  setJson_('bs_' + H.id, s); return boxView_(H);
+}
+/*>BOX*/
+
 /* ============================================================
  *  Status och inställningar
  * ============================================================ */
@@ -2771,6 +3505,7 @@ function deleteHouse_(H, me) {
     const hs = houses_();
     if (hs.length <= 1) throw new Error('Det sista huset kan inte tas bort');
     ['h_', 'hs_', 'hc_', 'hh_', 'ch_'].forEach(function (k) { props_().deleteProperty(k + H.id); });
+    bxDrop_(H.id);
     setJson_('houses', hs.filter(function (h) { return h.id !== H.id; }));
     CTX_ = null;
     log_('Huset "' + H.name + '" är borttaget', me.n, '-');
@@ -2881,6 +3616,7 @@ button:disabled{opacity:.5}
 .tbl{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}.tbl th{font-weight:600;color:var(--mut);font-size:12px;text-align:right;padding:4px 2px}.tbl td{text-align:right;padding:5px 2px;border-top:1px solid var(--line)}.tbl th:first-child,.tbl td:first-child{text-align:left}
 h3.tag{font-size:13px;margin:16px 0 6px;display:inline-block;padding:3px 9px;border-radius:999px;background:var(--bg);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}h3.tag.skarp{background:#ea580c22;color:#ea580c}
 .cheaph li{padding:8px 0}.chp{text-align:right}@media(max-width:350px){.cheaph li span:first-child{flex:none;min-width:0;width:4.2em}.cheaph .chp{flex:none}}.chp b{display:inline-block;color:#fff;border-radius:8px;padding:4px 9px;font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}.chp small{display:block;color:var(--mut);font-size:12px;margin-top:2px}.cheaph li span:first-child{min-width:5.5em}
+.bxh{margin:20px 0 6px;padding-top:14px;border-top:1px solid var(--line)}h3{font-size:16px}h3.bxh{margin-bottom:6px}.fsh.bxh h3{margin:0}.bxt td,.bxt th{padding-left:6px}.bxt td{vertical-align:top;line-height:1.35}.bxs{font-size:17px;font-weight:600;line-height:1.35;margin:0 0 6px}.bxg{touch-action:pan-y;-webkit-user-select:none;user-select:none}.bxl li{display:flex;justify-content:space-between;gap:12px;line-height:1.35}.bxl b{text-align:right;white-space:nowrap}.bxl small{color:var(--mut);font-size:13px}.bxd summary{padding:12px 0;font-weight:600;color:var(--acc)}.bxo{border:1px solid var(--line);border-radius:12px;padding:4px 12px 6px;margin:10px 0}
 .errrow{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.errrow div{display:flex;flex-direction:column}.errrow b{font-size:17px}
 .housebar{margin:0 0 14px}.housebar button{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .updguide ol{padding-left:22px;margin:6px 0 12px}.updguide li{margin:6px 0}
@@ -3303,17 +4039,149 @@ function chartHtml(plan, len) {
     '<div class="legend"><span><i style="background:var(--cheap)"></i>Billigt</span><span><i style="background:var(--norm)"></i>Normalt</span><span><i style="background:var(--exp)"></i>Dyrt</span></div>';
 }
 
+/* ---------- Svarta lådan ---------- */
+var BOX = { data: null, house: '', day: 0, own: null, open: false, err: '' };
+function boxCard() { return '<div id="bx">' + (BOX.data && BOX.house === S.house ? boxHtml() : '<div class="card"><h2>Svarta lådan</h2><p class="mut">' + (BOX.err ? esc(BOX.err) : 'Hämtar …') + '</p></div>') + '</div>'; }
+function boxLoad() {
+  var h = S.house; if (BOX.house !== h) { BOX.data = null; BOX.house = h; BOX.day = 0; BOX.own = null; BOX.open = false; BOX.err = ''; }
+  call('box').then(function (d) { if (S.house !== h) return; BOX.data = d; BOX.err = ''; if (!BOX.open) BOX.own = null; boxDraw(); })
+    .catch(function (e) { if (S.house !== h) return; BOX.err = e.message; if (!BOX.data) boxDraw(); });
+}
+function boxDraw() {
+  var el = $('bx'); if (!el || S.tab !== 'history') return; var y = window.scrollY;
+  try { el.outerHTML = boxCard(); if (BOX.data) boxGraphs(); } catch (e) { $('bx').innerHTML = '<div class="card"><h2>Svarta lådan</h2><p class="mut">Kunde inte visas: ' + esc(e.message) + '</p></div>'; }
+  window.scrollTo(0, y);
+}
+function n1(v, d) { return v === null || v === undefined ? '–' : v.toFixed(d === undefined ? 1 : d).replace('.', ',').replace('-', '−'); }
+function boxSum(list, l) {
+  var o = { n: 0, save: 0, me: 0, mt: 0, bt: 0, ml: 99, bl: 99 };
+  list.forEach(function (d) { if (d.c || !d.lv.length) return; var v = d.lv[l]; o.n++; o.save += v[0]; o.me += d.me[0]; o.mt += d.me[1]; o.bt += v[1]; o.ml = Math.min(o.ml, d.me[2]); o.bl = Math.min(o.bl, v[2]); });
+  return o;
+}
+function boxKr(o) {
+  var k = Math.round(o.save / 100), m = Math.ceil(Math.abs(o.me) * 0.06 / 100), pm = ' <span class="mut small">±' + m + '</span>';
+  if (k === 0) return 'Lika' + pm;
+  return k > 0 ? '<b style="color:var(--cheap)">' + k + ' kr</b>' + pm : 'Du var <b>' + -k + ' kr</b> bättre' + pm;
+}
+function boxWarm(o) {   // olika värme inne gör kronorna svåra att jämföra
+  var d = o.n ? (o.bt - o.mt) / o.n : 0; if (Math.abs(d) < 0.25) return '';
+  return '<p class="small" style="margin:8px 0">Den höll <b>' + n1(Math.abs(d)) + '° ' + (d > 0 ? 'varmare' : 'svalare') + '</b> än du i snitt under säsongen' + (d > 0 ? ', och det kostar. Därför kan du ha varit billigare utan att ha värmt smartare.' : '.') + '</p>';
+}
+function boxSeasonOf(k) { var m = +k.slice(5, 7), y = +k.slice(0, 4); return m >= 9 ? y : y - 1; }
+function boxHtml() {
+  var B = BOX.data, s = B.set, l = s.lv, D = B.days || [], T = B.today, yd = T ? dAdd(T, -1) : '', h;
+  h = '<div class="card"><div class="fsh"><h2>Svarta lådan</h2><span class="pill ' + (B.sure ? 'pc' : 'pn') + '">' + (B.sure ? 'Inlärd' : 'Osäkert') + '</span></div>' +
+    '<p class="mut small" style="margin:0 0 8px">Tittar på och räknar. Den styr aldrig pumpen.</p>' + (B.notes || []).map(function (n) { return '<div class="banner" style="margin:0 0 10px">' + esc(n) + '</div>'; }).join('');
+  // 1. Besparing
+  h += '<h3 class="bxh">Så mycket kunde du ha sparat</h3><div class="mut small" style="margin-bottom:4px">Läge: så många grader den får svänga upp och ner</div>' +
+    '<div class="seg" style="grid-template-columns:repeat(6,1fr)">' + [0, 1, 2, 3, 4, 5].map(function (i) { return '<button class="' + (i === l ? 'on' : '') + '" onclick="boxLv(' + i + ')">' + i + '</button>'; }).join('') + '</div>';
+  var P = [['Igår', D.filter(function (d) { return d.d === yd; })], ['7 dygn', D.filter(function (d) { return T && d.d >= dAdd(T, -7); })], ['Månaden', D.filter(function (d) { return T && d.d.slice(0, 7) === yd.slice(0, 7); })], ['Säsongen', D.filter(function (d) { return T && boxSeasonOf(d.d) === boxSeasonOf(yd); })]];
+  if (!D.some(function (d) { return !d.c; })) h += '<p class="mut">Visas när ett helt dygn har gått med en färdig plan. Planen görs när morgondagens elpris är klart, oftast strax efter kl. 13.</p>';
+  else {
+    h += '<table class="tbl bxt"><tr><th></th><th>Kronor</th><th>Snitt<br>du / den</th><th>Lägst<br>du / den</th></tr>' + P.map(function (p) {
+      var o = boxSum(p[1], l); if (!o.n) return '<tr><td>' + p[0] + '</td><td class="mut" colspan="3">' + (p[1][0] && p[1][0].c ? 'Räknas inte: ' + esc(p[1][0].c.charAt(0).toLowerCase() + p[1][0].c.slice(1)) : 'Inget räknat än') + '</td></tr>';
+      return '<tr><td>' + p[0] + '</td><td>' + boxKr(o) + '</td><td>' + n1(o.mt / o.n) + ' / ' + n1(o.bt / o.n) + '</td><td>' + n1(o.ml) + ' / ' + n1(o.bl) + '</td></tr>';
+    }).join('') + '</table>' + boxWarm(boxSum(P[3][1], l)) + '<p class="mut small">' + (B.sure ? '' : '<b>Osäkert</b> tills den lärt av 14 dygn och gissar innetemperaturen 12 timmar fram på 0,5 grader när. ') +
+      '± är felet i test på simulerade hus, eftersom lådan inte ser din verkliga förbrukning. Har huset mer eller mindre värme kvar än hos dig räknas det med.</p>';
+  }
+  var lo = B.base - l, hi = B.base + l;
+  if (B.cold && l && lo < B.cold[0]) h += '<div class="banner" style="margin:8px 0">Läge ' + l + ' får gå ner till ' + n1(lo) + '°. Du brukar trycka på Jag fryser vid ' + n1(B.cold[0]) + '° (' + B.cold[1] + (B.cold[1] === 1 ? ' gång' : ' gånger') + ').</div>';
+  if (B.hot && l && hi > B.hot[0]) h += '<div class="banner" style="margin:8px 0">Läge ' + l + ' får gå upp till ' + n1(hi) + '°. Du brukar trycka på Jag svettas vid ' + n1(B.hot[0]) + '° (' + B.hot[1] + (B.hot[1] === 1 ? ' gång' : ' gånger') + ').</div>';
+  // 2. Igår
+  var V = boxDays(); if (BOX.day >= V.length) BOX.day = 0;
+  if (V.length) {
+    var d = V[V.length - 1 - BOX.day];
+    h += '<div class="fsh bxh"><h3>' + (d.d === yd ? 'Igår' : esc(dDay(d.d))) + ': du och den</h3><div class="fsn"><button class="sec ar" aria-label="Dygnet före"' + (BOX.day >= V.length - 1 ? ' disabled' : '') + ' onclick="boxDay(1)">‹</button><button class="sec ar" aria-label="Dygnet efter"' + (BOX.day ? '' : ' disabled') + ' onclick="boxDay(-1)">›</button></div></div>' +
+      '<div class="fctip" id="bxt1">' + (d.c ? 'Räknas inte: ' + esc(d.c.charAt(0).toLowerCase() + d.c.slice(1)) + '.' : 'Läge ' + l + ': ' + boxKr(boxSum([d], l))) + '</div><div id="bxg1" class="bxg"></div>' +
+      '<div class="legend"><span><i style="background:var(--acc)"></i>Du</span>' + (d.x.b.length ? '<span><i style="background:var(--gs)"></i>Den</span>' : '') + '<span><i style="background:var(--norm)"></i>Elpris + elnät</span></div>';
+  }
+  // 3. Planen
+  h += '<h3 class="bxh">Planen framåt</h3>';
+  if (B.plan) h += '<p class="bxs">' + esc(B.plan.txt[l]) + '</p><div class="fctip" id="bxt2"></div><div id="bxg2" class="bxg"></div><div class="legend"><span><i style="background:var(--gs)"></i>Dens innetemperatur</span><span><i style="background:var(--norm)"></i>Elpris + elnät</span></div>' +
+    '<p class="mut small">Gjord ' + fmtDT(B.plan.at) + '. Timmar som har börjat ändras aldrig.</p>';
+  else h += '<p class="mut">Ingen plan just nu. Den görs när morgondagens elpris är klart.</p>';
+  // 4. Det den har lärt sig
+  h += '<h3 class="bxh">Det här har den lärt sig</h3>'; var F = B.facts;
+  if (!F) h += '<p class="mut">Inget än. Den lär sig varje natt.</p>';
+  else {
+    var li = function (a, b) { return '<li><span>' + a + '</span><b>' + b + '</b></li>'; }, tx = F.wx ? 'nu, ' + n1(F.to) + '° ute' : 'vid 0° ute';
+    h += '<ul class="list bxl">' + li('Huset svalnar på 8 timmar<br><small>pumpen av, 0° ute</small>', n1(F.cool) + '°') + li('En grad varmare tar<br><small>full effekt, ' + tx + '</small>', F.up === null ? 'klarar det inte' : F.up < 1 ? Math.max(5, Math.round(F.up * 12) * 5) + ' min' : n1(F.up) + ' tim') +
+      li('Värmebehov<br><small>' + tx + '</small>', n1(F.need) + ' kW') + li('COP nu / vid full effekt<br><small>från databladet</small>', n1(F.cop) + ' / ' + n1(F.copFull)) +
+      li('Dygn den lärt av', B.nd) + li('Gissar 12 timmar fram', B.rms === null ? '–' : '±' + n1(B.rms, B.rms < 0.95 ? 2 : 1) + '°') +
+      (B.cold ? li('Du trycker Jag fryser vid', n1(B.cold[0]) + '°') : '') + (B.hot ? li('Du trycker Jag svettas vid', n1(B.hot[0]) + '°') : '') + '</ul>';
+    var sk = Object.keys(B.sk || {});
+    if (sk.length) h += '<details class="bxd"><summary>Timmar den hoppat över, senaste 14 dygnen</summary><ul class="list bxl">' + sk.map(function (k) { return li(esc(B.why[k] || k), B.sk[k] + ' tim'); }).join('') + '</ul>' +
+      '<p class="mut small">Senast: ' + (B.spans || []).slice(0, 6).map(function (x) { return esc(dDay(dayK(x[0] * 36e5))) + ' ' + hh(x[0] * 36e5) + '–' + hh((x[0] + x[1]) * 36e5) + ' (' + { off: 'pumpen av', away: 'Borta/Av', gone: 'mätning saknas', wx: 'väder saknas', hot: 'varmare', cold: 'kallare' }[x[2]] + ')'; }).join(', ') + '</p></details>';
+  }
+  if (B.saved) h += '<p class="mut small">Historik sparas varje timme 1 september–31 maj' + (B.since ? ', hittills från ' + esc(dFmt(B.since, { day: 'numeric', month: 'long', year: 'numeric' })) : '') + '.' + (B.saved.size ? ' Tar ' + Math.max(1, Math.round(B.saved.size / 1000)) + ' kB av 500.' : '') + '</p>';
+  h += '<button class="sec full" onclick="boxOpen()">' + (BOX.open ? 'Stäng inställningar' : 'Lådans inställningar') + '</button>' + (BOX.open ? boxForm() : '');
+  return h + '</div>';
+}
+function boxDays() { return (BOX.data.days || []).filter(function (d) { return d.x; }); }
+function boxDay(n) { BOX.day = Math.max(0, BOX.day + n); boxDraw(); }
+function boxLv(l) { if (BOX.data.set.lv === l) return; BOX.data.set.lv = l; boxDraw(); call('saveBox', { lv: l }).catch(function (e) { toast(e.message); }); }
+function boxOpen() { BOX.open = !BOX.open; BOX.own = BOX.open ? BOX.data.set.own.map(function (o) { return o.slice(); }) : null; boxDraw(); }
+function boxForm() {
+  var s = BOX.data.set, h = '<h3 class="bxh">Tider med egna gränser</h3><p class="mut small" style="margin:0">Gränser, inte order: är elen billigast då får den värma mer, upp till Högst.</p>';
+  BOX.own.forEach(function (o, i) {
+    h += '<div class="bxo"><div class="row"><div><label>Från</label>' + hourSel('bo_a' + i, o[0]) + '</div><div><label>Till</label>' + hourSel('bo_b' + i, o[1]) + '</div></div><div class="row"><div>' + numField('bo_c' + i, 'Lägst (°)', o[2]) + '</div><div>' + numField('bo_d' + i, 'Högst (°)', o[3]) + '</div></div><button class="ghost" onclick="boxOwn(' + i + ')">Ta bort tiden</button></div>';
+  });
+  if (BOX.own.length < 3) h += '<button class="ghost" onclick="boxOwn(-1)">+ Lägg till tid</button>';
+  return h + '<label>Pump</label><select id="bo_p">' + BOX.data.pumps.map(function (p) { return '<option value="' + p[0] + '"' + (p[0] === s.pump ? ' selected' : '') + '>' + esc(p[1]) + '</option>'; }).join('') + '</select>' +
+    numField('bo_g', 'Elnät och elskatt (öre per kWh, inkl. moms)', s.grid, 1) +
+    '<label>Ort (för väder)</label><input id="bo_o" value="' + esc(s.ort) + '" placeholder="' + (BOX.data.place === 'från Sensibo' ? 'Hämtas från Sensibo' : 'Till exempel Nynäshamn') + '">' +
+    '<button class="full" onclick="boxSave(this)">Spara</button><button class="danger full" onclick="boxReset(this)">Börja om inlärningen</button>';
+}
+function boxRead() { BOX.own = BOX.own.map(function (o, i) { return [+val('bo_a' + i), +val('bo_b' + i), val('bo_c' + i), val('bo_d' + i)]; }); }
+function boxOwn(i) {
+  boxRead(); var k = { p: val('bo_p'), g: val('bo_g'), o: val('bo_o') };
+  if (i < 0) BOX.own.push([22, 6, 18, 22]); else BOX.own.splice(i, 1);
+  boxDraw(); $('bo_p').value = k.p; $('bo_g').value = k.g; $('bo_o').value = k.o;
+}
+function boxSave(btn) {
+  boxRead(); busy(btn, call('saveBox', { own: BOX.own, pump: val('bo_p'), grid: val('bo_g'), ort: val('bo_o') }), 'Sparat för ' + houseName()).then(function (d) { BOX.data = d; BOX.open = false; boxDraw(); }).catch(function () {});
+}
+function boxReset(btn) {
+  if (!confirm('Börja om inlärningen för ' + houseName() + '? Historiken och tidigare dygn finns kvar.')) return;
+  busy(btn, call('saveBox', { reset: 1 }), 'Inlärningen börjar om').then(function (d) { BOX.data = d; BOX.open = false; boxDraw(); }).catch(function () {});
+}
+/* Temperatur överst och pris under, samma tidslinje. o: { el, tip, h0, n, me, box, p, hh(i) } */
+function boxGraph(o) {
+  var el = $(o.el); if (!el) return; var W = el.clientWidth || 300, H = 200, L = 30, R = 6, T = 8, h1 = 112, y2 = 138, h2 = 40, iw = W - L - R, n = o.n, all = (o.me || []).concat(o.box || []).filter(function (v) { return v !== null; }), g = '';
+  if (!all.length) { el.innerHTML = '<p class="mut">Mätningar saknas det här dygnet.</p>'; return; }
+  var lo = Math.floor(Math.min.apply(null, all) / 10 - 0.2), hi = Math.ceil(Math.max.apply(null, all) / 10 + 0.2), st = hi - lo > 5 ? 2 : 1, ps = o.p.filter(function (v) { return v !== null; }), pm = ps.length ? Math.max.apply(null, ps.concat([50])) : 100, bw = iw / n;
+  var X = function (i) { return L + (i + 0.5) * bw; }, Y = function (v) { return T + (hi - v / 10) / (hi - lo) * h1; };
+  for (var t = lo; t <= hi; t += st) g += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(t * 10) + '" y2="' + Y(t * 10) + '" stroke="var(--line)"/><text x="' + (L - 5) + '" y="' + (Y(t * 10) + 4) + '" text-anchor="end">' + t + '°</text>';
+  g += '<text x="' + (L - 5) + '" y="' + (y2 + 9) + '" text-anchor="end">' + n1(pm / 100) + '</text><text x="' + (L - 5) + '" y="' + (y2 + h2) + '" text-anchor="end">0</text>';
+  o.p.forEach(function (v, i) { if (v === null) return; var b = Math.max(1, Math.max(0, v) / pm * h2); g += '<rect x="' + (L + i * bw + 0.75).toFixed(1) + '" y="' + (y2 + h2 - b).toFixed(1) + '" width="' + Math.max(1, bw - 1.5).toFixed(1) + '" height="' + b.toFixed(1) + '" rx="1.5" fill="var(--norm)"/>'; });
+  var line = function (a, c) { var p = '', on = false; a.forEach(function (v, i) { if (v === null) { on = false; return; } p += (on ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1); on = true; }); return '<path d="' + p + '" fill="none" stroke="' + c + '" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round"/>'; };
+  if (o.me) g += line(o.me, 'var(--acc)'); if (o.box && o.box.length) g += line(o.box, 'var(--gs)');
+  for (var i = 0; i < n; i++) if (o.hh(i) % 6 === 0) g += '<text x="' + Math.min(W - 14, Math.max(L, L + i * bw)).toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + pad2(o.hh(i)) + '</text>';
+  g += '<line id="' + o.el + 'c" y1="' + T + '" y2="' + (y2 + h2) + '" stroke="var(--fg)" style="display:none"/>';
+  el.innerHTML = '<svg width="' + W + '" height="' + H + '" style="display:block;font-size:12px;fill:var(--mut)" role="img" aria-label="Innetemperatur och elpris per timme">' + g + '</svg>';
+  el.onpointerdown = el.onpointermove = function (e) {
+    var k = Math.floor((e.clientX - el.getBoundingClientRect().left - L) / bw); if (k < 0 || k >= n) return; var c = $(o.el + 'c'); c.style.display = ''; c.setAttribute('x1', X(k)); c.setAttribute('x2', X(k));
+    $(o.tip).innerHTML = 'Kl. ' + pad2(o.hh(k)) + ': ' + (o.me ? 'du <b>' + (o.me[k] === null ? '–' : n1(o.me[k] / 10) + '°') + '</b>, ' : '') + (o.box && o.box.length ? 'den <b>' + n1(o.box[k] / 10) + '°</b>, ' : '') + '<b>' + (o.p[k] === null ? '–' : krs(o.p[k])) + '</b> kr/kWh';
+  };
+}
+function boxGraphs() {
+  var B = BOX.data, l = B.set.lv, V = boxDays(), d = V[V.length - 1 - BOX.day], P = B.plan;
+  if (d) { var k0 = d.x.t.length; boxGraph({ el: 'bxg1', tip: 'bxt1', n: k0, me: d.x.t, box: d.x.b[l] || null, p: d.x.p, hh: function (i) { return k0 === 24 ? i : k0 === 23 ? (i < 2 ? i : i + 1) : (i < 3 ? i : i - 1); } }); }
+  if (P) boxGraph({ el: 'bxg2', tip: 'bxt2', n: P.n, box: P.t[l], p: P.pr, hh: function (i) { return +hh((P.h0 + i) * 36e5); } });
+}
+
 /* ---------- Historik ---------- */
 var HIST = { data: null, hours: 24 };
 function viewHistory() {
-  var h = houseBar() + '<h1>Historik' + (S.st.houses.length > 1 ? ' – ' + esc(houseName()) : '') + '</h1><div class="card"><div class="seg histseg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
+  var h = houseBar() + '<h1>Historik' + (S.st.houses.length > 1 ? ' – ' + esc(houseName()) : '') + '</h1>' + boxCard() + '<div class="card"><div class="seg histseg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
     '<button class="' + (HIST.hours === 24 ? 'on' : '') + '" onclick="HIST.hours=24;drawHist()">Senaste dygnet</button>' +
     '<button class="' + (HIST.hours === 72 ? 'on' : '') + '" onclick="HIST.hours=72;drawHist()">3 dygn</button></div>' +
     '<div id="hc" style="height:240px"><div class="center" style="padding:90px 0"><span class="spin"></span></div></div>' +
     '<div class="legend"><span><i style="background:var(--acc)"></i>Inne</span><span><i style="background:#ea580c"></i>Inställt</span><span><i style="background:var(--norm);opacity:.5"></i>Elpris</span></div></div>' +
     '<div id="hstats"></div>' +
-    '<p class="mut small">En mätpunkt sparas var 15:e minut. Historiken sparas i 3 dygn.</p>';
+    '<p class="mut small">En mätpunkt sparas var 15:e minut. Den här grafen visar 3 dygn.</p>';
   render(h, true);
+  if (BOX.data && BOX.house === S.house) boxGraphs(); boxLoad();
   call('history').then(function (d) { HIST.data = d; drawHist(); }).catch(function (e) { $('hc').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
 }
 function drawHist() {
@@ -3371,7 +4239,7 @@ function drawHist() {
     '<div><div class="mut small">Högst</div><b style="font-size:20px">' + deg(Math.max.apply(null, ins)) + '°</b></div>' +
     '<div><div class="mut small">Pumpen på</div><b style="font-size:20px">' + Math.round(onShare * 100) + ' %</b></div></div></div>';
 }
-window.addEventListener('resize', function () { if (S.tab === 'history' && HIST.data) drawHist(); });
+window.addEventListener('resize', function () { if (S.tab === 'history' && HIST.data) drawHist(); if (S.tab === 'history' && BOX.data && $('bxg2')) boxGraphs(); });
 
 /* Dra fingret (eller musen) över grafen för att se exakta värden */
 function histCursor(e) {
@@ -3571,8 +4439,8 @@ function errSvg(weeks) {
 }
 
 /* ---------- SE3: laddråd, fyra grafer och uppföljning (2.8.0). Visas bara – styr aldrig pumpen. ---------- */
-var FS = [['s', 'Sammanvägd'], ['m1', 'Modell 1'], ['m2', 'Modell 2'], ['m3', 'Modell 3 (öppen)']];
-var FO = { s: 0, m1: 0, m2: 0, m3: 0 };                 // så många dygn bakåt varje graf är bläddrad (0 = startläget)
+var FS = [['s', 'Sammanvägd'], ['m1', 'Modell 1'], ['m2', 'Modell 2'], ['m3', 'Modell 3 (öppen)'], ['m4', 'Modell 4 (Chronos)']];
+var FO = { s: 0, m1: 0, m2: 0, m3: 0, m4: 0 };                 // så många dygn bakåt varje graf är bläddrad (0 = startläget)
 var FSEL = {};                                          // vald timme i varje graf: { d: dag, h: timme }
 var FCH = { key: '', house: '', data: null, busy: false, err: '' };   // historiken hämtas först när någon bläddrar bakåt
 function dMs(k) { return Date.UTC(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10)); }
@@ -3583,7 +4451,7 @@ function krp(v) { return krs(v).replace('-', '−'); }
 function dDay(k) { return dFmt(k, { weekday: 'short' }) + ' ' + dFmt(k, { day: 'numeric', month: 'short' }); }
 function hNow() { return +new Date().toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Stockholm' }).slice(0, 2); }
 function hSpan(h) { return 'kl. ' + pad2(h) + '–' + pad2(h + 1); }
-function fsIdx(key) { for (var i = 0; i < 4; i++) if (FS[i][0] === key) return i; }
+function fsIdx(key) { for (var i = 0; i < FS.length; i++) if (FS[i][0] === key) return i; }
 function fsMax() { var d = FCH.data && FCH.data.days, m = 60; if (d) Object.keys(d).forEach(function (k) { if (d[k].g) m = Math.max(m, dDiff(k, dayK(Date.now()))); }); return m; }
 
 /* Dygnen en graf visar: d dag, a verkligt pris, g gissat pris, t 0 testat bakåt / 1 skarpt / 2 gissningen just nu, at när den gjordes, lo–hi osäkerhet. */
@@ -3605,7 +4473,7 @@ function fsWin(key, off) {
   }
   return out;
 }
-/* Skalan räknas på alla fyra modellerna, så att graferna har samma y-axel när de visar samma dygn. */
+/* Skalan räknas på alla modellerna, så att graferna har samma y-axel när de visar samma dygn. */
 function fsGeo(off) {
   var lo = Infinity, hi = -Infinity;
   FS.forEach(function (f) {
@@ -3733,7 +4601,7 @@ function fcBusyTxt(fc) {
     : '<span class="spin"></span> Räknar fram gissningarna … Det tar några sekunder och visas sedan av sig självt.') + '</div>';
 }
 function modelsTxt(fc) {
-  var nm = { m1: '1', m2: '2', m3: '3' }, w = fc.why || {}, have = Object.keys(nm).filter(function (m) { return !w[m]; }), miss = Object.keys(nm).filter(function (m) { return w[m]; });
+  var nm = { m1: '1', m2: '2', m3: '3', m4: '4' }, w = fc.why || {}, have = Object.keys(nm).filter(function (m) { return !w[m]; }), miss = Object.keys(nm).filter(function (m) { return w[m]; });
   var l = have.map(function (m) { return nm[m]; });
   return '<p style="margin:12px 0 0"><b>Med just nu:</b> ' + (l.length ? (l.length > 1 ? 'modell ' + l.slice(0, -1).join(', ') + ' och ' + l[l.length - 1] : 'bara modell ' + l[0]) : 'ingen modell') + '</p>' +
     miss.map(function (m) { return '<p class="mut small" style="margin:2px 0 0">Modell ' + nm[m] + ' är inte med: ' + esc(w[m]) + '.</p>'; }).join('');
@@ -3769,21 +4637,22 @@ function fc3Cards(fc) {
   x += '<p class="mut small">Snittet av modellerna nedan, och det som alla råd bygger på. Räknas om när nya priser eller nytt väder kommer' + (fc.at ? ' (senast ' + fmtDT(fc.at) + ')' : '') + '. Gissningen styr aldrig pumpen.</p>';
   h += fsCard(FS[0], x);
   var e = fc.eff || {}, sg = function (v, inv) { if (v == null) return '–'; var y = inv ? -v : v; return (y < 0 ? '−' : '+') + String(Math.abs(Math.round(y * 10) / 10)).replace('.', ','); }, w = fc.why || {};
-  var no = function (m) { return w[m] ? '<p class="mut" style="margin:10px 0 0">Saknas just nu: ' + esc(w[m]) + '.' + (m === 'm3' && fc.openErr ? ' <span class="small">(' + esc(fc.openErr) + ')</span>' : '') + '</p>' : ''; };
+  var no = function (m) { return w[m] ? '<p class="mut" style="margin:10px 0 0">Saknas just nu: ' + esc(w[m]) + '.' + ((m === 'm3' || m === 'm4') && fc.openErr ? ' <span class="small">(' + esc(fc.openErr) + ')</span>' : '') + '</p>' : ''; };
   h += fsCard(FS[1], no('m1') + '<p class="mut small">Samma modell som i 2.7.2: dygnsmedel senaste 90 dygnen, dygnsform för vardag och helg, och väder.' +
     (fc.eff ? ' Inlärt just nu (öre/kWh i dygnets snitt, exkl. moms): 1° kallare i Stockholm ' + sg(e.tS, true) + ', 1 m/s mer vind i Göteborg/Karlstad ' + sg(e.wS) + ', i Sundsvall ' + sg(e.wN) + ', i Nordtyskland ' + sg(e.wDE) + ', helg eller röd dag ' + sg(e.off) + '.' : '') + '</p>');
   h += fsCard(FS[2], no('m2') + '<p class="mut small">Räknar varje timme för sig med priser, kalender, temperatur, vind och sol i Sverige, Danmark och Tyskland senaste 270 dygnen. Väder från <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0).</p>');
   h += fsCard(FS[3], no('m3') + '<p class="mut small">Källa: <a href="https://8bitcat.github.io/elprisprognos/" target="_blank" rel="noopener">8bitcat Elprisprognos</a> (CC BY 4.0), här justerad mot det senaste kända priset.' + (fc.open ? ' Prognosen gjordes ' + fmtDT(fc.open.at) + '.' : '') + '</p>');
+  h += fsCard(FS[4], no('m4') + '<p class="mut small">Chronos-2 från Amazon, en färdigtränad AI för tidsserier. Räknas ut varje dag av <a href="https://8bitcat.github.io/elprisprognos/" target="_blank" rel="noopener">8bitcat Elprisprognos</a> (CC BY 4.0), här justerad mot det senaste kända priset.' + (fc.open ? ' Prognosen gjordes ' + fmtDT(fc.open.at) + '.' : '') + '</p>');
   return h + perfCard(fc);
 }
 function perfCard(fc) {
-  var L = S.fcLead || 1, li = { 1: 0, 3: 1, 5: 2 }[L], N = S.fcN === 30 ? 1 : 0, nm = ['Sammanvägd', 'Modell 1', 'Modell 2', 'Modell 3', 'Snitt 7 dygn'];
+  var L = S.fcLead || 1, li = { 1: 0, 3: 1, 5: 2 }[L], N = S.fcN === 30 ? 1 : 0, nm = ['Sammanvägd', 'Modell 1', 'Modell 2', 'Modell 3', 'Modell 4', 'Snitt 7 dygn'];
   var seg = function (n, list, on, set) { return '<div class="seg" style="grid-template-columns:repeat(' + n + ',1fr);margin-bottom:8px">' + list.map(function (q) { return '<button class="' + (q[0] === on ? 'on' : '') + '" onclick="S.' + set + '=' + q[0] + ';viewPrices()">' + q[1] + '</button>'; }).join('') + '</div>'; };
   var sgn = function (v) { var r = Math.round(v); return (r > 0 ? '+' : r < 0 ? '−' : '±') + Math.abs(r); };
   var tab = function (sum) {
-    var T = sum.t[N][li], p = sum.p[N], mx = Math.max.apply(null, T.map(function (r) { return r ? r[4] : 0; }));
+    var T0 = sum.t[N][li], T = T0.slice(0, 4).concat([T0[5], T0[4]]), p = sum.p[N], mx = Math.max.apply(null, T.map(function (r) { return r ? r[4] : 0; }));
     if (!mx) return '<p class="mut small" style="margin:0">Inga jämförelser än för ' + L + ' dygn fram.</p>';
-    var few = T[3] && T[3][4] < mx ? ' Modell 3 saknades ' + (mx - T[3][4]) + ' av dygnen, så dess siffror går inte att jämföra rakt av.' : '';
+    var few = [3, 4].map(function (i) { var n = T[i] ? T[i][4] : 0; return n < mx ? ' Modell ' + i + ' saknades ' + (mx - n) + ' av dygnen, så dess siffror går inte att jämföra rakt av.' : ''; }).join('');
     return '<p class="mut small" style="margin:0 0 4px">' + (mx < 2 ? '1 dygn' : dFmt(p[0], { day: 'numeric', month: 'short' }) + ' – ' + dFmt(p[1], { day: 'numeric', month: 'short' }) + ', ' + mx + ' dygn') + '.' + few + '</p>' +
       '<table class="tbl"><tr><th></th><th>Fel</th><th>00–08</th><th>Medelfel</th><th>Träff</th></tr>' + T.map(function (r, i) {
         var b = i ? '' : 'b'; return '<tr class="' + b + '"><td>' + nm[i] + '</td>' + (r ? '<td>' + oreTxt(r[0]) + '</td><td>' + oreTxt(r[1]) + '</td><td>' + sgn(r[2]) + '</td><td>' + String(r[3].toFixed(1)).replace('.', ',') + '</td>' : '<td>–</td><td>–</td><td>–</td><td>–</td>') + '</tr>';
@@ -3806,7 +4675,7 @@ function fcStart() {
   S.fcRun = true; S.fcTry = (S.fcTry || 0) + 1;
   call('fcRun').catch(function () { return false; }).then(function (r) {
     setTimeout(function () {
-      call('status').then(function (st) { S.fcRun = false; S.st = st; if (S.tab === 'prices' && !S.guide && !S.chgEdit) viewPrices(); fcStart(); }).catch(function () { S.fcRun = false; });
+      call('status', { v: BOOT.v || 1 }).then(function (st) { S.fcRun = false; S.st = st; if (S.tab === 'prices' && !S.guide && !S.chgEdit) viewPrices(); fcStart(); }).catch(function () { S.fcRun = false; });
     }, r ? 0 : 5000);
   });
 }
