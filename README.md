@@ -10,7 +10,8 @@ Körs gratis i Google Apps Script, i ditt eget Google-konto.
 |---|---|
 | [`Code.gs`](Code.gs) | **Laddaren.** Klistras in i `Kod.gs` en gång och ändras inte vid uppdateringar. |
 | [`appsscript.json`](appsscript.json) | Manifestet med behörigheterna. Klistras in en gång. |
-| [`app/app.js`](app/app.js) | Själva appen. Klistras **inte** in – laddaren hämtar den. |
+| [`src/app.js`](src/app.js) | Läsbar källkod. Ändra här. |
+| [`app/app.js`](app/app.js) | Samma app utan kommentarer och onödiga blanksteg, byggd av `node tools/bygg.js` (kör `npm install` först). Laddaren hämtar alltid just den här filen. Klistras **inte** in. |
 | [`app/app.json`](app/app.json) | Version, storlek och SHA-256 för `app.js`. Laddaren kontrollerar mot den. |
 
 **Uppdatera:** en administratör trycker *Inställningar → Uppdatering → Sök efter uppdatering → Uppdatera till …*.
@@ -220,6 +221,19 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
 
 > Behörigheten för mejl ingår i `appsscript.json`. Om du installerade en äldre version utan den:
 > tryck på Uppdatera i appen och kör sedan `setup` en gång i redigeraren för att godkänna.
+
+### Nytt i lådan från 2.9.1
+
+- **Manuellt läge:** lådan pausar. Timmarna sparas men används inte till inlärning, och inte heller de 12 följande. Dygn med
+  mer än 2 manuella timmar räknas inte i besparingen. När läget ändras görs en ny plan från husets verkliga temperatur.
+- **Eldar med ackumulatortank** (av från början): den extra värmen uppskattas timme för timme. Planen räknar bara med det som
+  funnits minst fyra dygn av fem, efter 14 dygn. Värmebehovet lärs från de lugnaste timmarna. Skiljer de sig för lite från
+  ett vanligt dygn står startvärdet kvar. Test i 6 simulerade hus (500 liter, eldning 5–6 dagar i veckan, 35 dygn):
+  värmebehovet blev 4–26 % fel, besparingen i läge 2 inom 25 % bara i 3 av 6 hus (som mest 15 kr fel). Därför står kortet
+  alltid på **Osäkert** för hus med tank.
+- **Reserv för vädret:** nekar Open-Meteo hämtas utetemperaturen från [SMHI:s öppna prognos SNOW1gv1](https://opendata.smhi.se/metfcst/snow1gv1/introduction)
+  ([villkor, CC BY 4.0](https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning)), bearbetad: glesare steg fylls ut till varje timme.
+  Bara lådan använder den, högst 8 omgångar per dygn. Sol och gångna timmar som saknas lämnas tomma och fylls i när Open-Meteo svarar igen.
 
 ## Säkerhet
 
