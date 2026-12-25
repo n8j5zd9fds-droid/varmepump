@@ -134,6 +134,18 @@ billigaste timmar (gamla 1,8). 5–6 dagar fram var den dock något sämre än b
 Kärnkraftsstopp (Nord Pool UMM), vatten- och kärnkraftsproduktion (eSett), solinstrålning och vind i Danmark
 testades men förbättrade inte gissningen och används inte.
 
+**2.7.2:** Gissningen börjar vid sista kända timpriset och glider över mot modellens nivå (skillnaden klingar av
+med exp(−timmar/12), även över dygnsgränser), och språng 23→00 mellan gissade dygn begränsas till vad som är
+vanligt i verkliga priser (90:e percentilen senaste 28 dygnen). På de 16 veckorna före slutprovet sjönk felet
+för första gissade dygnet från 33,9 till 28,4 öre/kWh och kl. 00–08 från 31,8 till 19,2 öre (exkl. moms).
+Testade men inte medtagna (under 1 % skillnad): dygnsankare, löpande rättning av medelfelet och kortare
+halveringstid för prisnivån. Saknas väderprognos för ett gissat dygn visas *Väderprognos saknas – gissningen är
+bara ett snitt* med orsak och tid för nästa försök, och *Troligen billigaste dygn* döljs. Framtida väder hämtas
+först i ett litet anrop; historik bara för dygn som saknas. Nekas anropet görs nya försök efter 10, 20 och 40
+minuter och sedan varje timme, och senast hämtade prognos används under tiden. Uppföljningen visar *Gissar just
+nu i snitt X öre för högt/lågt (senaste 14 dygnen)*, testat bakåt och skarpt var för sig. Efter en uppdatering
+räknas gissningen om direkt och sidan laddas om när servern har en nyare version.
+
 Historiken modellen behöver och testresultaten ligger i `app/fc_se3.json` (elpriser från elprisetjustnu.se,
 väder från Open-Meteo.com, CC BY 4.0) och hämtas en gång, så att gissningen är färdigtränad direkt. Sedan
 räknas den om bara när nya priser eller nytt väder kommer, eller när dygnet byts.

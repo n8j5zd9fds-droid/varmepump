@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.7.1';
+const APP_VERSION = '2.7.2';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -63,7 +63,7 @@ const HOUSE_KEYS_ = Object.keys(HOUSE_DEFAULTS_);
 function doGet(e) {
   // ?k=<token> i adressen: inloggningen följer med adressen (Safari raderar lagring i appens ram).
   const k = e && e.parameter && e.parameter.k;
-  const boot = { k: (typeof k === 'string' && /^[0-9a-f]{64}$/.test(k)) ? k : '', url: ScriptApp.getService().getUrl() || '' };
+  const boot = { k: (typeof k === 'string' && /^[0-9a-f]{64}$/.test(k)) ? k : '', url: ScriptApp.getService().getUrl() || '', v: APP_VERSION };
   const html = HTML_.replace('/*BOOT*/', function () { return 'BOOT = ' + JSON.stringify(boot).replace(/</g, '\\u003c') + ';'; });
   return HtmlService.createHtmlOutput(html)
     .setTitle('Värmepumpen')
@@ -1251,11 +1251,12 @@ function fcKey_(area, now) {
   const pc = readPrices_(area);
   const last = pc && pc.days ? Object.keys(pc.days).sort().pop() : '';
   const wx = getJson_('wx_' + area, null);
-  return dayKey_(now) + '|' + last + '|' + (wx ? wx.at : 0);
+  return dayKey_(now) + '|' + last + '|' + (wx ? wx.at : 0) + '|' + APP_VERSION;
 }
 function weatherDue_(area, now) {
   const wx = getJson_('wx_' + area, null);
   if (!wx) return true;
+  if (fc2Uses_(area) && wx.failAt && wx.failAt > wx.at) return now >= (wx.next || wx.failAt + WX_RETRY_MS_);
   if (wx.failAt && wx.failAt > wx.at) return now - wx.failAt >= WX_RETRY_MS_;
   return now - wx.at >= WX_EVERY_MS_ - 5 * 60 * 1000;
 }
@@ -1331,9 +1332,9 @@ function fc2Feats_(rec, k, opt) {
   if (opt.mellan) { out.push(kind === 'mellan' ? 1 : 0); out.push(kind === 'klam' ? 1 : 0); }
   return out;
 }
-function fc2Predict_(hist, fut, D, opt, info) {
+/** Nivåmodell tränad på dygn t.o.m. D: vägd ridge (väder + helg), vind ≤ 0, nivån med egen halveringstid. */
+function fc2Fit_(hist, D, opt, info) {
   const days = Object.keys(hist).filter(function (k) { return k <= D && fc2Diff_(k, D) < opt.histDays; }).sort();
-  // Nivå: vägd regression av dygnsmedel på väder/kraft + helg (+ mellandag/klämdag).
   let rows = [];
   days.forEach(function (k) {
     const f = fc2Feats_(hist[k], k, opt);
@@ -1354,8 +1355,7 @@ function fc2Predict_(hist, fut, D, opt, info) {
     rows.forEach(function (r) { if (!r.x0) r.x0 = r.x; r.x = r.x0.map(function (v, j) { return zeroed.indexOf(j) >= 0 ? 0 : v; }); });
     fit = fc2Ridge_(rows, nx, opt.lambda);
   }
-  if (info) info.zeroed = zeroed.map(function (j) { return opt.vars[j]; });
-  if (opt.robust) {   // ett enskilt extremt dygn får begränsad vikt (Huber)
+  if (opt.robust) {
     for (let it = 0; it < 2; it++) {
       const res = rows.map(function (r) { return Math.abs(r.y - fc2Lin_(fit, r.x)); }).sort(function (a, b) { return a - b; });
       const c = Math.max(5, 1.5 * res[Math.floor(res.length / 2)] / 0.6745);
@@ -1363,14 +1363,57 @@ function fc2Predict_(hist, fut, D, opt, info) {
       fit = fc2Ridge_(rows, nx, opt.lambda);
     }
   }
-  if (info) { info.fit = fit; info.n = rows.length; }
-  // Senaste kända dygnets fel, som klingar av med f per dag (dag D = idag, priserna kända).
+  // Prisnivån kan följa senaste veckorna snabbare än vädersambanden (egen halveringstid).
+  if (opt.halfLvl && opt.halfLvl !== opt.half) {
+    let sw = 0, s = 0;
+    rows.forEach(function (r) { const w = Math.pow(0.5, fc2Diff_(r.k, D) / opt.halfLvl); sw += w; s += w * (r.y - (fc2Lin_(fit, r.x) - fit.b0)); });
+    fit.b0 = s / sw;
+  }
+  if (info) { info.fit = fit; info.n = rows.length; info.zeroed = zeroed.map(function (j) { return opt.vars[j]; }); }
+  return { fit: fit, days: days, zeroed: zeroed };
+}
+/** Nivå för dygn k. Saknade variabler: senast kända värde (dygn D), annars medel. Returnerar [nivå, saknas väder]. */
+function fc2Level_(m, rec, k, D, hist, opt) {
+  const f = fc2Feats_(rec || { x: {} }, k, opt).map(function (v, j) { return m.zeroed.indexOf(j) >= 0 ? 0 : v; });
+  let miss = false;
+  for (let j = 0; j < opt.vars.length; j++) if (!isFinite(f[j])) {
+    miss = true;
+    const last = fc2Feats_(hist[D] || { x: {} }, D, opt)[j];
+    f[j] = m.zeroed.indexOf(j) >= 0 ? 0 : isFinite(last) ? last : m.fit.mu[j];
+  }
+  return [fc2Lin_(m.fit, f), miss];
+}
+/** Fel (verkligt − gissat dygnsmedel) för dygn t, gissat med en modell tränad t.o.m. dygnet före. */
+function fc2Hind_(hist, t, opt) {
+  if (!hist[t]) return null;
+  const m = fc2Fit_(hist, fc2Add_(t, -1), opt);
+  if (!m) return null;
+  const f = fc2Feats_(hist[t], t, opt);
+  if (f.some(function (v) { return !isFinite(v); })) return null;
+  return hist[t].y - fc2Level_(m, hist[t], t, fc2Add_(t, -1), hist, opt)[0];
+}
+function fc2Predict_(hist, fut, D, opt, info) {
+  const m = fc2Fit_(hist, D, opt, info);
+  if (!m) return null;
+  const days = m.days;
+  // Dygnsankare: senaste kända dygnets fel (modell tränad t.o.m. dygnet före) * a^dagar.
+  let anchor = 0;
+  if (opt.anchorA > 0) { const e = fc2Hind_(hist, D, opt); if (e !== null) anchor = e; }
+  // Löpande rättning: andel av medelfelet för de senaste N dygnens gissningar.
+  let bias = 0;
+  if (opt.biasK > 0 && opt.biasN > 0) {
+    let s = 0, n = 0;
+    for (let j = 0; j < opt.biasN; j++) { const e = fc2Hind_(hist, fc2Add_(D, -j), opt); if (e !== null) { s += e; n++; } }
+    if (n) bias = opt.biasK * s / n;
+  }
+  if (info) { info.anchor = anchor; info.bias = bias; }
+  // Senaste kända dygnets fel med den gamla metoden (i urvalet; behålls avstängd).
   let lastErr = 0;
-  if (opt.arF > 0 && hist[D]) { const f = fc2Feats_(hist[D], D, opt); if (f.every(isFinite)) lastErr = hist[D].y - fc2Lin_(fit, f); }
+  if (opt.arF > 0 && hist[D]) lastErr = hist[D].y - fc2Level_(m, hist[D], D, D, hist, opt)[0];
   // Dygnsform: avvikelse från dygnets medel per timme, vardag och helg/röd dag för sig.
-  const shape = { wd: null, off: null }, shapeLvl = { wd: 0, off: 0 };
+  const shape = { wd: null, off: null };
   ['wd', 'off'].forEach(function (cls) {
-    const acc = [], ws = []; let lw = 0, ly = 0;
+    const acc = [], ws = [];
     for (let h = 0; h < 24; h++) { acc[h] = 0; ws[h] = 0; }
     days.forEach(function (k) {
       const r = hist[k], age = fc2Diff_(k, D);
@@ -1378,23 +1421,45 @@ function fc2Predict_(hist, fut, D, opt, info) {
       const w = Math.pow(0.5, age / opt.halfShape);
       const ref = opt.scaleShape ? Math.max(r.y, opt.floor) : 1;
       r.h.forEach(function (v, h) { acc[h] += w * (v - r.y) / ref; ws[h] += w; });
-      lw += w; ly += w * r.y;
     });
-    if (ws[0]) { shape[cls] = acc.map(function (v, h) { return v / ws[h]; }); shapeLvl[cls] = ly / lw; }
+    if (ws[0]) shape[cls] = acc.map(function (v, h) { return v / ws[h]; });
   });
   if (!shape.wd) shape.wd = shape.off; if (!shape.off) shape.off = shape.wd;
   if (!shape.wd) return null;
-  const out = {};
+  const hrs = [], missing = [];
   for (let l = 1; l <= 6; l++) {
-    const k = fc2Add_(D, l), rec = fut[k] || { x: {} };
-    const f = fc2Feats_(rec, k, opt);
-    // Saknas en variabel i prognosen används senast kända värde.
-    for (let j = 0; j < opt.vars.length; j++) if (!isFinite(f[j])) { const last = fc2Feats_(hist[D] || { x: {} }, D, opt)[j]; f[j] = isFinite(last) ? last : fit.mu[j]; }
-    let lvl = fc2Lin_(fit, f) + lastErr * Math.pow(opt.arF, l);
+    const k = fc2Add_(D, l), lv = fc2Level_(m, fut[k], k, D, hist, opt);
+    if (lv[1]) missing.push(k);
+    const lvl = lv[0] + lastErr * Math.pow(opt.arF || 0, l) + anchor * Math.pow(opt.anchorA || 0, l) + bias;
     const s = offDay_(k) ? shape.off : shape.wd, ref = opt.scaleShape ? Math.max(lvl, opt.floor) : 1;
-    const p = []; for (let h = 0; h < 24; h++) p.push(Math.round((lvl + s[h] * ref) * 10) / 10);
-    out[k] = p;
+    for (let h = 0; h < 24; h++) hrs.push(lvl + s[h] * ref);
   }
+  // Timankare: skillnaden mot sista kända timmen läggs på och klingar av över dygnsgränserna.
+  const lastH = hist[D] && hist[D].h ? hist[D].h[23] : null;
+  if (opt.hourG > 0 && lastH !== null) {
+    let diff;
+    if (opt.hourMode === 'resid') { const lvD = fc2Level_(m, hist[D], D, fc2Add_(D, -1), hist, opt)[0]; diff = lastH - (lvD + (offDay_(D) ? shape.off : shape.wd)[23]); }
+    else diff = lastH - hrs[0];
+    for (let t = 0; t < hrs.length; t++) hrs[t] += opt.hourG * diff * Math.exp(-(t + (opt.hourMode === 'resid' ? 1 : 0)) / opt.hourT);
+  }
+  // Inga språng 23→00 mellan gissade dygn som är större än vad som är vanligt i verkliga priser.
+  if (opt.jumpCap) {
+    const js = [];
+    days.forEach(function (k) { const p = hist[fc2Add_(k, -1)]; if (hist[k].h && p && p.h) js.push(Math.abs(hist[k].h[0] - p.h[23])); });
+    if (js.length >= 7) {
+      js.sort(function (a, b) { return a - b; });
+      const cap = js[Math.floor(js.length * 0.9)];
+      for (let l = 1; l < 6; l++) {
+        const i0 = l * 24, j = hrs[i0] - hrs[i0 - 1];
+        if (Math.abs(j) <= cap) continue;
+        const c = (j > 0 ? cap : -cap) - j;
+        for (let h = 0; h < 24; h++) { const w = Math.exp(-h / 4) / 2; hrs[i0 + h] += c * w; hrs[i0 - 1 - h] -= c * w; }
+      }
+    }
+  }
+  const out = {};
+  for (let l = 1; l <= 6; l++) out[fc2Add_(D, l)] = hrs.slice((l - 1) * 24, l * 24).map(function (v) { return Math.round(v * 10) / 10; });
+  if (info) info.missing = missing;
   return out;
 }
 
@@ -1408,7 +1473,10 @@ const FC2_OPT_ = { vars: ['tS', 'wS', 'wN', 'wDE'], histDays: 90, half: 20, lamb
   shapeDays: 14, shapeDaysOff: 28, halfShape: 5, scaleShape: false, floor: 20, mellan: false,
   // Vind får aldrig höja priset (2.7.1). Mellandagar = halva helgavdraget: jularna 2022–2025 gav andelen
   // 1,12 / 0,36 / 1,22 / 0,53 efter hänsyn till temperatur och vind – för spretigt, därför 0,5.
-  nonPos: ['wS', 'wN', 'wDE'], mellanFrac: 0.5 };
+  nonPos: ['wS', 'wN', 'wDE'], mellanFrac: 0.5,
+  // 2.7.2 (valt på de 16 veckorna före slutprovet): timankare g=1, T=12 timmar och spärr mot språng vid midnatt.
+  // Testade utan att tas med (under 1 % skillnad ovanpå dessa): dygnsankare, löpande rättning, kortare halveringstid.
+  hourG: 1, hourT: 12, hourMode: 'jump', jumpCap: true };
 // Orter: Stockholm (temperatur), Göteborg och Karlstad (vind 80 m, och temperatur för gamla modellen),
 // Sundsvall (vind 100 m), nordvästra Tyskland (vind 100 m). De tre första är också gamla modellens orter.
 const FC2_LOCS_ = [[59.33, 18.07], [57.71, 11.97], [59.38, 13.50], [62.39, 17.31], [54.00, 9.00]];
@@ -1416,60 +1484,79 @@ const FC2_HIST_URL_ = 'app/fc_se3.json';
 
 function fc2Uses_(area) { return area === FC2_AREA_; }
 
-/** Väder för SE3: ett anrop ger både gamla modellens dygnsmedel (wx_) och modell 2:s variabler (wx2_). */
-function weatherSE3_(now) {
-  const old = getJson_('wx_SE3', null), old2 = getJson_('wx2_SE3', { at: 0, d: {} });
-  if (old && now - old.at < WX_EVERY_MS_ - 5 * 60 * 1000 && old2.at === old.at) return { wx: old, wx2: old2 };
-  if (old && old.failAt && now - old.failAt < WX_RETRY_MS_) return { wx: old, wx2: old2 };
-  const today = dayKey_(now);
-  let have = 0; for (let i = 1; i <= FC2_OPT_.histDays; i++) if (old2.d[dayAdd_(today, -i)]) have++;
-  const past = have >= FC2_OPT_.histDays - 2 ? 2 : 92;   // Open-Meteo ger högst 92 dygn bakåt; sedan räcker 2
+/** Väntetid efter nekade väderanrop (SE3): 10, 20, 40 minuter, sedan varje timme. */
+function wxWait_(fails) { return ([10, 20, 40][fails - 1] || 60) * 60 * 1000; }
+
+/** Hämtar Open-Meteo för SE3:s orter. range: { past, days } eller { start, end }. Returnerar { d, d2 } eller kastar. */
+function fetchWxSE3_(range) {
   const url = WEATHER_URL_ + '?latitude=' + FC2_LOCS_.map(function (p) { return p[0]; }).join(',') +
     '&longitude=' + FC2_LOCS_.map(function (p) { return p[1]; }).join(',') +
-    '&hourly=temperature_2m,wind_speed_10m,wind_speed_80m,wind_speed_100m&wind_speed_unit=ms&past_days=' + past +
-    '&forecast_days=8&timezone=Europe%2FStockholm';
+    '&hourly=temperature_2m,wind_speed_10m,wind_speed_80m,wind_speed_100m&wind_speed_unit=ms' +
+    (range.start ? '&start_date=' + range.start + '&end_date=' + range.end : '&past_days=' + range.past + '&forecast_days=' + range.days) +
+    '&timezone=Europe%2FStockholm';
+  const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
+  if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo nekade anropet (för många anrop just nu)' : 'Open-Meteo svarade ' + r.getResponseCode());
+  const j = JSON.parse(r.getContentText());
+  if (!Array.isArray(j) || j.length !== FC2_LOCS_.length) throw new Error('Open-Meteo gav ett oväntat svar');
+  const day = function (loc, v) {
+    const hr = loc.hourly, acc = {};
+    if (!hr || !Array.isArray(hr.time) || !hr[v]) return acc;
+    hr.time.forEach(function (t, i) { const x = hr[v][i]; if (x === null || x === undefined) return; const k = String(t).slice(0, 10); const a = acc[k] = acc[k] || [0, 0]; a[0] += Number(x); a[1]++; });
+    Object.keys(acc).forEach(function (k) { acc[k] = acc[k][1] >= 12 ? acc[k][0] / acc[k][1] : null; });
+    return acc;
+  };
+  const r1 = function (v) { return v === null || v === undefined || !isFinite(v) ? null : Math.round(v * 10) / 10; };
+  const T = [0, 1, 2].map(function (i) { return day(j[i], 'temperature_2m'); });
+  const W80 = [0, 1, 2].map(function (i) { const a = day(j[i], 'wind_speed_80m'); return Object.keys(a).length ? a : day(j[i], 'wind_speed_10m'); });
+  const wN = day(j[3], 'wind_speed_100m'), wDE = day(j[4], 'wind_speed_100m');
+  const d = {}, d2 = {};
+  Object.keys(T[0]).forEach(function (k) {
+    const t3 = T.map(function (a) { return a[k]; }), w3 = W80.map(function (a) { return a[k]; });
+    const ok = function (v) { return v !== null && v !== undefined; };
+    if (t3.every(ok) && w3.every(ok)) d[k] = [r1((t3[0] + t3[1] + t3[2]) / 3), r1((w3[0] + w3[1] + w3[2]) / 3)];
+    const x = [r1(T[0][k]), r1(ok(W80[1][k]) && ok(W80[2][k]) ? (W80[1][k] + W80[2][k]) / 2 : null), r1(wN[k]), r1(wDE[k])];
+    if (x.every(function (v) { return v !== null; })) d2[k] = x;
+  });
+  if (!Object.keys(d2).length) throw new Error('Open-Meteo gav inga värden');
+  return { d: d, d2: d2 };
+}
+
+/** Väder för SE3: först framtida väder i ett litet anrop, sedan bara saknade historiska dygn. */
+function weatherSE3_(now) {
+  const old = getJson_('wx_SE3', null), old2 = getJson_('wx2_SE3', { at: 0, d: {} });
+  if (!weatherDue_('SE3', now)) return { wx: old, wx2: old2 };
+  const today = dayKey_(now);
+  const merge = function (prev, nw, days) {
+    const keep = dayAdd_(today, -days), all = {};
+    if (prev) Object.keys(prev).forEach(function (k) { if (k >= keep) all[k] = prev[k]; });
+    Object.keys(nw).forEach(function (k) { if (k >= keep) all[k] = nw[k]; });
+    return all;
+  };
+  let wx, wx2;
   try {
-    const get = function () { return UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } }); };
-    let r = get();
-    if (r.getResponseCode() === 429 || r.getResponseCode() >= 500) { Utilities.sleep(4000); r = get(); }
-    if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo är tillfälligt överbelastat' : 'Open-Meteo svarade ' + r.getResponseCode());
-    let j = JSON.parse(r.getContentText());
-    if (!Array.isArray(j) || j.length !== FC2_LOCS_.length) throw new Error('Open-Meteo gav ett oväntat svar');
-    // Dygnsmedel per ort och variabel.
-    const day = function (loc, v) {
-      const hr = loc.hourly, acc = {};
-      if (!hr || !Array.isArray(hr.time) || !hr[v]) return acc;
-      hr.time.forEach(function (t, i) { const x = hr[v][i]; if (x === null || x === undefined) return; const k = String(t).slice(0, 10); const a = acc[k] = acc[k] || [0, 0]; a[0] += Number(x); a[1]++; });
-      Object.keys(acc).forEach(function (k) { acc[k] = acc[k][1] >= 12 ? acc[k][0] / acc[k][1] : null; });
-      return acc;
-    };
-    const r1 = function (v) { return v === null || v === undefined || !isFinite(v) ? null : Math.round(v * 10) / 10; };
-    const T = [0, 1, 2].map(function (i) { return day(j[i], 'temperature_2m'); });
-    const W80 = [0, 1, 2].map(function (i) { const a = day(j[i], 'wind_speed_80m'); return Object.keys(a).length ? a : day(j[i], 'wind_speed_10m'); });
-    const wN = day(j[3], 'wind_speed_100m'), wDE = day(j[4], 'wind_speed_100m');
-    const d = {}, d2 = {};
-    Object.keys(T[0]).forEach(function (k) {
-      const t3 = T.map(function (a) { return a[k]; }), w3 = W80.map(function (a) { return a[k]; });
-      if (t3.every(function (v) { return v !== null && v !== undefined; }) && w3.every(function (v) { return v !== null && v !== undefined; }))
-        d[k] = [r1((t3[0] + t3[1] + t3[2]) / 3), r1((w3[0] + w3[1] + w3[2]) / 3)];
-      const x = [r1(T[0][k]), r1(W80[1][k] !== null && W80[2][k] !== null ? (W80[1][k] + W80[2][k]) / 2 : null), r1(wN[k]), r1(wDE[k])];
-      if (x.every(function (v) { return v !== null; })) d2[k] = x;
-    });
-    if (!Object.keys(d).length || !Object.keys(d2).length) throw new Error('Open-Meteo gav inga värden');
-    const merge = function (prev, nw, days) {
-      const keep = dayAdd_(today, -days), all = {};
-      if (prev) Object.keys(prev).forEach(function (k) { if (k >= keep && k < today) all[k] = prev[k]; });
-      Object.keys(nw).forEach(function (k) { if (k >= keep) all[k] = nw[k]; });
-      return all;
-    };
-    const wx = { at: now, d: merge(old && old.d, d, FC_HIST_DAYS_) }, wx2 = { at: now, d: merge(old2.d, d2, FC2_OPT_.histDays + 2) };
-    setJson_('wx_SE3', wx); setJson_('wx2_SE3', wx2);
-    return { wx: wx, wx2: wx2 };
+    const f = fetchWxSE3_({ past: 1, days: 8 });
+    wx = { at: now, d: merge(old && old.d, f.d, FC_HIST_DAYS_) };
+    wx2 = { at: now, d: merge(old2.d, f.d2, FC2_OPT_.histDays + 2) };
   } catch (e) {
-    const err = cleanErr_(e);
-    const o = old || { at: 0, d: {} }; o.failAt = now; o.err = err; setJson_('wx_SE3', o);
+    // Senast hämtade prognos behålls; nytt försök efter 10, 20, 40 minuter och sedan varje timme.
+    const o = old || { at: 0, d: {} };
+    o.fails = (o.failAt && o.failAt > o.at ? o.fails || 0 : 0) + 1;
+    o.failAt = now; o.next = now + wxWait_(o.fails); o.err = cleanErr_(e);
+    setJson_('wx_SE3', o);
     return { wx: o, wx2: old2 };
   }
+  // Historik: bara dygn som saknas (det mesta finns i fc_se3.json).
+  const miss = [];
+  for (let i = 2; i <= FC2_OPT_.histDays; i++) { const k = dayAdd_(today, -i); if (!wx2.d[k] || (i <= FC_HIST_DAYS_ && !wx.d[k])) miss.push(k); }
+  if (miss.length && !(old && old.histFailAt && now - old.histFailAt < WX_EVERY_MS_ - 5 * 60 * 1000)) {
+    try {
+      const h = fetchWxSE3_({ start: miss[miss.length - 1], end: miss[0] });
+      Object.keys(h.d2).forEach(function (k) { if (!wx2.d[k] && k < dayAdd_(today, -1)) wx2.d[k] = h.d2[k]; });
+      Object.keys(h.d).forEach(function (k) { if (!wx.d[k] && k < dayAdd_(today, -1) && k >= dayAdd_(today, -FC_HIST_DAYS_)) wx.d[k] = h.d[k]; });
+    } catch (e) { wx.histFailAt = now; }
+  }
+  setJson_('wx_SE3', wx); wx2.at = now; setJson_('wx2_SE3', wx2);
+  return { wx: wx, wx2: wx2 };
 }
 
 /** Historik och testresultat från repot – hämtas EN gång så att modellen är färdigtränad direkt. */
@@ -1501,7 +1588,7 @@ function loadFcHistory_(now) {
 }
 
 /** Dygnsmedel 90 dygn bakåt: från timhistoriken, och saknade dygn hämtas några i taget. */
-function syncPriceMeans_(ph, now) {
+function syncPriceMeans_(ph, now, noFetch) {
   const py = getJson_('py_SE3', { d: {} }), today = dayKey_(now);
   Object.keys(ph.d).forEach(function (k) { const a = ph.d[k]; py.d[k] = Math.round(a.reduce(function (x, y) { return x + y; }, 0) / a.length * 10) / 10; });
   let fetched = 0, miss = 0;
@@ -1509,7 +1596,7 @@ function syncPriceMeans_(ph, now) {
     const k = dayAdd_(today, -i);
     if (py.d[k] !== undefined) continue;
     miss++;
-    if (fetched >= 4) continue;
+    if (fetched >= 4 || noFetch) continue;
     fetched++;
     try { const raw = fetchPriceDay_('SE3', k); if (raw) { const l = validDay_(raw, k); py.d[k] = Math.round(l.reduce(function (x, y) { return x + y[1]; }, 0) / l.length * 10) / 10; miss--; } }
     catch (e) { /* nästa gång */ }
@@ -1546,6 +1633,9 @@ function evaluateLive_(ph, fs2, fsOld) {
         if (!x[1]) return; const a = W[x[0]]; a[0] = Math.round((a[0] + x[1][0]) * 10) / 10; a[1] += x[1][1]; a[2]++;
       });
       const sc = score(p), g = Math.floor((lead - 1) / 2);
+      // Medelfel med tecken (gissat − verkligt) per dygn, alla horisonter.
+      fl.s = fl.s || {}; const sg = fl.s[k] = fl.s[k] || [0, 0];
+      sg[0] = Math.round((sg[0] + mean24_(p) - mean24_(act)) * 10) / 10; sg[1]++;
       W.g[g][0] = Math.round((W.g[g][0] + sc[0]) * 10) / 10; W.g[g][1]++;
       if (lead === 1 || lead === 3 || lead === 5) { const row = fv[k] = fv[k] || [null, null, null, null]; row[(lead + 1) / 2] = Math.round(mean24_(p) * 10) / 10; }
       any = true;
@@ -1554,15 +1644,16 @@ function evaluateLive_(ph, fs2, fsOld) {
     fl.ev.push(k);
   });
   fl.ev = fl.ev.sort().slice(-40);
+  if (fl.s) { const sk = Object.keys(fl.s).sort(); while (sk.length > 20) delete fl.s[sk.shift()]; }
   const weeks = Object.keys(fl.w).sort(); while (weeks.length > 12) delete fl.w[weeks.shift()];
   const days = Object.keys(fv).sort(); while (days.length > 35) delete fv[days.shift()];
   setJson_('fl_SE3', fl); setJson_('fv_SE3', fv);
 }
 
 /** Räknar om modell 2. Körs när nya priser eller nytt väder kommit, eller när dygnet bytts. */
-function updateForecast2_(now, ph, wx2) {
+function updateForecast2_(now, ph, wx2, noFetch) {
   const today = dayKey_(now);
-  const pm = syncPriceMeans_(ph, now), py = pm.py;
+  const pm = syncPriceMeans_(ph, now, noFetch), py = pm.py;
   // Senaste kända dygn: idag, eller imorgon när morgondagens priser kommit (räknas om direkt).
   const pc = readPrices_('SE3');
   let D = today;
@@ -1594,7 +1685,25 @@ function updateForecast2_(now, ph, wx2) {
   const eff = {};   // inlärda samband i öre per enhet
   if (info.fit) FC2_OPT_.vars.forEach(function (v, j) { eff[v] = Math.round(info.fit.b[j] / info.fit.sd[j] * 10) / 10; });
   if (info.fit) eff.off = Math.round(info.fit.b[FC2_OPT_.vars.length] / info.fit.sd[FC2_OPT_.vars.length] * 10) / 10;
-  setJson_('fc2_SE3', { at: now, D: D, p: p || {}, eff: eff, n: info.n || 0, miss: pm.miss, err: p ? '' : 'Väntar på prishistorik' });
+  // Gissar just nu för högt eller lågt? Dag-1-gissningar för de senaste 14 dygnen, räknade om med
+  // samma modell och bara data som fanns dagen före (testat bakåt, räknas en gång per nytt dygn).
+  const prev = getJson_('fc2_SE3', {});
+  let hb = prev.hb && prev.hb.D === D && prev.ver === APP_VERSION ? prev.hb : null;
+  if (!hb && p) {
+    let s = 0, n = 0;
+    for (let j = 0; j < 14; j++) {
+      const t = dayAdd_(D, -j), t0 = dayAdd_(t, -1);
+      if (!hist[t] || !hist[t].h || !hist[t0]) continue;
+      const sub = {}; Object.keys(hist).forEach(function (k) { if (k <= t0) sub[k] = hist[k]; });
+      const g = fc2Predict_(sub, { [t]: { x: hist[t].x } }, t0, FC2_OPT_);
+      if (!g || !g[t]) continue;
+      s += mean24_(g[t]) - mean24_(hist[t].h); n++;
+    }
+    hb = { D: D, v: n ? Math.round(s / n * 10) / 10 : null, n: n };
+  }
+  const wxs = getJson_('wx_SE3', {});
+  setJson_('fc2_SE3', { at: now, D: D, p: p || {}, eff: eff, n: info.n || 0, miss: pm.miss, err: p ? '' : 'Väntar på prishistorik',
+    ver: APP_VERSION, missWx: info.missing || [], wxErr: wxs.failAt && wxs.failAt > wxs.at ? wxs.err || '' : '', wxNext: wxs.failAt && wxs.failAt > wxs.at ? wxs.next || 0 : 0, hb: hb });
 }
 
 /** Elpris-fliken med modell 2: graf, troligen billigaste dygn och timmar, och uppföljning (testat bakåt / skarpt). */
@@ -1606,7 +1715,9 @@ function fc2View_(H, k, now, pts, knownEnd, byDay, fc, fc2, bt) {
     .map(function (d) { return { d: d, m: byDay[d].h.reduce(function (s, x) { return s + x[1]; }, 0) / byDay[d].h.length, e: byDay[d].g ? (dayErr[byDay[d].lead] || 0) * k : 0 }; })
     .sort(function (a, b) { return a.m - b.m; });
   let cheapDay = null;
-  if (cand.length) {
+  // Saknas väderprognos för något gissat dygn visas inte "Troligen billigaste dygn".
+  const noWx = Object.keys(byDay).filter(function (d) { return byDay[d].g && byDay[d].noWx; });
+  if (cand.length && !noWx.length) {
     const a = cand[0], b = cand[1];
     cheapDay = { d: a.d, ms: localMid_(a.d), avg: Math.round(a.m * 10) / 10, sure: !b || (b.m - a.m) >= Math.max(a.e, b.e), alt: b ? localMid_(b.d) : 0 };
   }
@@ -1626,7 +1737,7 @@ function fc2View_(H, k, now, pts, knownEnd, byDay, fc, fc2, bt) {
     period: bt.period, final: bt.final ? { n: bt.final.n.map(r1), o: bt.final.o.map(r1), m: bt.final.m.map(r1), hit: bt.final.hit, cover: bt.cover } : null,
     weeks: (bt.weeks || []).slice(-8).map(function (w) { return [w[0], r1(w[1]), r1(w[2]), r1(w[3]), w[4], w[5], w[6], w[7]]; })
   } : null;
-  const fl = getJson_('fl_SE3', { w: {} }), fv = getJson_('fv_SE3', {});
+  const fl = getJson_('fl_SE3', { w: {}, s: {} }), fv = getJson_('fv_SE3', {});
   const lw = Object.keys(fl.w).sort();
   const avg = function (a) { return a && a[2] ? [r1(a[0] / a[2]), Math.round(a[1] / a[2] * 100) / 100] : [null, null]; };
   const live = {
@@ -1640,11 +1751,22 @@ function fc2View_(H, k, now, pts, knownEnd, byDay, fc, fc2, bt) {
     const pick = sv && sv[0] !== null && (sv[1] !== null || sv[2] !== null || sv[3] !== null) ? ['s', sv] : bv ? ['b', bv] : null;
     if (pick) series.push([localMid_(d), pick[0], r1(pick[1][0]), r1(pick[1][1]), r1(pick[1][2]), r1(pick[1][3])]);
   }
+  // Gissar just nu för högt/lågt: skarpt (sparade gissningar) och testat bakåt (räknat om i appen) – var för sig.
+  let liveBias = null; {
+    const sk = Object.keys(fl.s || {}).filter(function (d) { return dayDiff_(d, today) <= 14; });
+    let s = 0, n = 0; sk.forEach(function (d) { s += fl.s[d][0]; n += fl.s[d][1]; });
+    if (sk.length >= 3) liveBias = { v: r1(s / n), days: sk.length };
+  }
+  const hb = fc2 && fc2.hb && fc2.hb.v !== null && fc2.hb.n >= 5 ? { v: r1(fc2.hb.v), n: fc2.hb.n } : null;
+  let wxNote = '';
+  if (noWx.length || (fc2 && fc2.wxErr && !Object.keys(fc2.p || {}).length)) wxNote = 'Väderprognos saknas – gissningen är bara ett snitt' + (fc2.wxErr ? ' (' + fc2.wxErr + ')' : '') +
+    '. Nytt försök ' + (fc2.wxNext ? 'kl. ' + Utilities.formatDate(new Date(fc2.wxNext), TZ, 'HH:mm') : 'inom 5 minuter') + '.';
   const eff = fc2 && fc2.eff ? { tS: r1(fc2.eff.tS), wS: r1(fc2.eff.wS), wN: r1(fc2.eff.wN), wDE: r1(fc2.eff.wDE), off: r1(fc2.eff.off), n: fc2.n } : null;
   return {
     v2: true, pts: pts, knownEnd: knownEnd, at: fc2 ? fc2.at : 0,
     note: fc2 ? (fc2.err || (fc && fc.err) || '') : 'Gissningen räknas fram vid nästa automatiska körning (inom 5 minuter).',
-    cheapDay: cheapDay, cheapHours: cheapHours, back: back, live: live, series: series, eff: eff, err: [null, null, null], weeks: []
+    cheapDay: cheapDay, cheapHours: cheapHours, back: back, live: live, series: series, eff: eff, err: [null, null, null], weeks: [],
+    wxNote: wxNote, liveBias: liveBias, backBias: hb
   };
 }
 
@@ -1656,7 +1778,12 @@ function forecastView_(H, pc, now) {
   const show = function (o) { return Math.round(shownPrice_(H, o) * 10) / 10; };
   const pts = [];
   let knownEnd = 0;
-  const use2 = fc2Uses_(H.area), fc2 = use2 ? getJson_('fc2_SE3', null) : null, bt = use2 ? getJson_('bt_SE3', null) : null;
+  const use2 = fc2Uses_(H.area), bt = use2 ? getJson_('bt_SE3', null) : null;
+  let fc2 = use2 ? getJson_('fc2_SE3', null) : null;
+  // Efter en uppdatering: räkna om direkt med sparade priser och sparat väder (den gamla visas om det inte går).
+  if (fc2 && fc2.ver !== APP_VERSION) {
+    try { updateForecast2_(now, getJson_('ph_SE3', { d: {} }), getJson_('wx2_SE3', { at: 0, d: {} }), true); fc2 = getJson_('fc2_SE3', fc2); } catch (e) { /* den gamla gissningen visas */ }
+  }
   const byDay = {};   // per dygn: [timpriser som visas], gissat?, dagar fram
   for (let i = 0; i < FC_DAYS_; i++) {
     const d = dayAdd_(today, i);
@@ -1666,10 +1793,12 @@ function forecastView_(H, pc, now) {
       byDay[d] = { h: row, g: false, lead: 0 };
     } else if (use2 && fc2 && fc2.p && fc2.p[d]) {
       // Modell 2: bandet innehöll verkligt pris i ca 80 % av timmarna i testet bakåt.
-      const lead = Math.max(1, dayDiff_(fc2.D, d)), band = bt && bt.band ? bt.band[Math.min(6, lead)] || 0 : 0;
+      // Bandet: smalt precis efter sista kända pris, bredare längre fram (80 % av timmarna i testet bakåt).
+      const lead = Math.min(6, Math.max(1, dayDiff_(fc2.D, d)));
+      const bandAt = function (h) { return bt && bt.band2 ? bt.band2[lead - 1][Math.floor(h / 4)] : bt && bt.band ? bt.band[lead] || 0 : 0; };
       const row = [];
-      dayHours_(d).forEach(function (t) { const v = show(fc2.p[d][hourOf_(t)]); pts.push([t, v, 1, Math.round(band * k * 10) / 10]); row.push([t, v]); });
-      byDay[d] = { h: row, g: true, lead: Math.min(6, lead) };
+      dayHours_(d).forEach(function (t) { const h = hourOf_(t), v = show(fc2.p[d][h]); pts.push([t, v, 1, Math.round(bandAt(h) * k * 10) / 10]); row.push([t, v]); });
+      byDay[d] = { h: row, g: true, lead: lead, noWx: (fc2.missWx || []).indexOf(d) >= 0 };
     } else if (!use2 && fc && fc.p && fc.p[d]) {
       const lead = i, sd = (fc.sd && fc.sd[Math.max(1, lead)]) || 0;
       dayHours_(d).forEach(function (t) { pts.push([t, show(fc.p[d][hourOf_(t)]), 1, Math.round(sd * 1.28 * k * 10) / 10]); });
@@ -2380,7 +2509,7 @@ a{color:var(--acc)}
 <div id="app"><div class="center"><span class="spin"></span></div></div>
 <div id="nav"></div>
 <script>
-var BOOT = { k: '', url: '' };
+var BOOT = { k: '', url: '', v: '' };
 /*BOOT*/
 var T = null;
 try { T = localStorage.getItem('vp_token'); } catch (e) {}
@@ -2432,6 +2561,8 @@ function render(html, showNav) {
   // Samma vy som förut (t.ex. efter + eller −): behåll scrollpositionen.
   var key = (T ? S.tab : 'out') + (S.guide ? 'g' + S.guide.step : '');
   var y = window.scrollY;
+  if (S.newVer && S.st) html = '<div class="banner upd">Ny version ' + esc(S.st.version) + ' är installerad. ' +
+    (reloadUrl() ? '<a href="' + esc(reloadUrl()) + '" target="_top">Tryck här för att ladda om</a>' : 'Ladda om sidan') + '.</div>' + html;
   $('app').innerHTML = html;
   $('nav').innerHTML = showNav ? navHtml() : '';
   window.scrollTo(0, key === S.viewKey ? y : 0);
@@ -2513,6 +2644,8 @@ function refresh(btn) {
   var p = call('status', btn ? { fresh: true } : {});
   if (btn) busy(btn, p);
   return p.then(function (st) {
+    // Servern har en nyare version än sidan: ladda om sidan automatiskt (en gång).
+    if (BOOT.v && st.version && st.version !== BOOT.v && !S.reloading) { S.reloading = true; autoReload(); }
     S.st = st;
     if (st.house && st.house !== S.house) { S.house = st.house; try { localStorage.setItem('vp_house', st.house); } catch (e) {} }
     if (!S.draftDirty) { S.draft = null; S.tdraft = null; }
@@ -2939,7 +3072,8 @@ function hoursTxt(hs) {   // [1,2,3,14] -> "01–04, 14"
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function oreTxt(v) { return v == null ? '–' : String(Math.round(v)).replace('-', '−'); }
 function fc2Card(fc) {
-  var h = '<div class="card"><h2>Kommande 7 dygn</h2>';
+ var h = '<div class="card"><h2>Kommande 7 dygn</h2>';
+  if (fc.wxNote) h += '<div class="banner warn" style="margin-bottom:10px">' + esc(fc.wxNote) + '</div>';
   if (!fc.pts.length) h += '<p class="mut">' + esc(fc.note || 'Gissningen räknas fram inom 5 minuter.') + '</p>';
   else {
     FCV = fc;
@@ -2965,7 +3099,7 @@ function fc2Card(fc) {
       ', 1 m/s mer vind i Göteborg/Karlstad ' + sg(fc.eff.wS) + ', i Sundsvall ' + sg(fc.eff.wN) + ', i Nordtyskland ' + sg(fc.eff.wDE) +
       ', helg eller röd dag ' + sg(fc.eff.off) + ', mellandag hälften av det (räknat på ' + fc.eff.n + ' dygn, nyare väger tyngre).</p>';
   }
-  h += '<p class="mut small">Gissningen bygger på dygnsmedel senaste 90 dygnen, dygnsformen (vardag/helg) och väderprognos från Open-Meteo (CC BY 4.0). Mer vind får aldrig höja gissat pris. ' +
+  h += '<p class="mut small">Gissningen bygger på dygnsmedel senaste 90 dygnen, dygnsformen (vardag/helg) och väderprognos från Open-Meteo (CC BY 4.0). Mer vind får aldrig höja gissat pris. Första gissade timmen börjar vid sista kända timpriset och glider sedan över mot modellens nivå (halva vägen efter ca 8 timmar), utan orimliga språng vid midnatt. ' +
     'Elpriser från elprisetjustnu.se. Räknas om när nya priser eller nytt väder kommer' + (fc.at ? ' (senast ' + fmtT(fc.at) + ')' : '') +
     '. Den styr aldrig pumpen.' + (fc.note ? ' ' + esc(fc.note) : '') + '</p></div>';
   return h + perfCard(fc);
@@ -2986,7 +3120,7 @@ function perfCard(fc) {
   var b = fc.back;
   if (b && b.final) {
     var f = b.final;
-    h += '<h3 class="tag">Testat bakåt</h3><p class="mut small" style="margin:0 0 6px">' + esc(b.period) + '. Fel i öre/kWh i slutprovet (de 4 sista veckorna):</p>' +
+    h += '<h3 class="tag">Testat bakåt</h3><p class="mut small" style="margin:0 0 6px">' + esc(b.period) + '. Fel i öre/kWh i slutprovet (de 4 sista veckorna). Ny = nuvarande modell, Gamla = modellen före 2.7.0:</p>' +
       '<table class="tbl"><tr><th></th><th>1–2 d</th><th>3–4 d</th><th>5–6 d</th><th>Alla</th></tr>' +
       [['Ny modell', f.n], ['Gamla', f.o], ['Snitt 7 dygn', f.m]].map(function (r) { return '<tr><td>' + r[0] + '</td>' + r[1].map(function (v) { return '<td>' + oreTxt(v) + '</td>'; }).join('') + '</tr>'; }).join('') + '</table>' +
       '<p class="small" style="margin:6px 0 0">Träff på dygnets 4 billigaste timmar: ny <b>' + String(f.hit.n).replace('.', ',') + '</b>, gamla ' + String(f.hit.o).replace('.', ',') + ', snitt 7 dygn ' + String(f.hit.m).replace('.', ',') + ' av 4.' +
@@ -2994,14 +3128,20 @@ function perfCard(fc) {
     h += weekTable('Fel per vecka, testat bakåt (öre/kWh)', b.weeks, true);
   }
   // Skarpt – gissningar sparade dag för dag sedan uppdateringen
+  if (fc.backBias) h += biasTxt(fc.backBias.v, 'dag 1, räknat om för de senaste ' + fc.backBias.n + ' dygnen');
   var lv = fc.live || { weeks: [] };
   h += '<h3 class="tag skarp">Skarpt</h3>';
+  if (fc.liveBias) h += biasTxt(fc.liveBias.v, 'sparade gissningar, ' + fc.liveBias.days + ' dygn');
   if (lv.weeks && lv.weeks.length) {
     var gr = lv.groups || [];
     h += '<div class="errrow"><div><span class="mut small">1–2 dagar fram</span><b>' + oreTxt(gr[0]) + ' öre</b></div><div><span class="mut small">3–4 dagar</span><b>' + oreTxt(gr[1]) + ' öre</b></div><div><span class="mut small">5–6 dagar</span><b>' + oreTxt(gr[2]) + ' öre</b></div></div>' +
       weekTable('Fel per vecka, skarpt (öre/kWh)', lv.weeks, false);
   } else h += '<p class="mut small" style="margin:0">Inga skarpa jämförelser än. Varje dag sparas gissningen före kl. 13 och jämförs när det verkliga priset kommer – första siffran kommer efter ett par dygn.</p>';
   return h + '</div>';
+}
+function biasTxt(v, what) {
+  var r = Math.round(v);
+  return '<p style="margin:6px 0"><b>Gissar just nu i snitt ' + (r === 0 ? 'rätt nivå' : Math.abs(r) + ' öre för ' + (r > 0 ? 'högt' : 'lågt')) + '</b> <span class="mut small">(senaste 14 dygnen, ' + esc(what) + ')</span></p>';
 }
 function weekTable(title, weeks, back) {
   if (!weeks || !weeks.length) return '';
@@ -3321,6 +3461,12 @@ function restoreUpd(btn) {
   if (!confirm('Byta tillbaka till version ' + (L && L.prev ? L.prev.v : '') + '? Nuvarande version sparas och du kan byta tillbaka igen.')) return;
   busy(btn, call('loader.restore')).then(function (x) { S.upd = { done: x, what: 'Återställd' }; refresh(); })
     .catch(function (e) { S.upd = { err: e.message }; draw(); });
+}
+function autoReload() {
+  var u = reloadUrl();
+  try { if (u) window.top.location.href = u; else location.reload(); } catch (e) { try { location.reload(); } catch (e2) {} }
+  // Om webbläsaren inte tillåter automatisk omladdning: visa en knapp.
+  setTimeout(function () { if (S.st) { S.newVer = true; draw(); } }, 4000);
 }
 function reloadUrl() { return BOOT.k && BOOT.k === T ? keepUrl() : BOOT.url; }
 function updHtml() {
