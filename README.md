@@ -122,45 +122,65 @@ Under staplarna visar fliken Elpris en linjegraf från aktuell timme till och me
 Verkliga priser är en heldragen linje, gissningen en streckad linje med ett skuggat band för osäkerheten
 (bredare ju längre fram). Ett lodrätt streck visar var kända priser slutar. Tryck på grafen för pris och tid.
 
-**Elområde SE3 (från 2.7.0)** använder en ny modell som testats bakåt på 20 veckor (aug–dec 2026) med de priser
-och väderprognoser som faktiskt var kända före kl. 13 dagen då gissningen gjordes. Dygnets snittpris räknas
-fram ur de senaste 90 dygnen (nyare dygn väger tyngre, halveringstid 20 dygn) med temperatur i Stockholm,
-vind i Göteborg/Karlstad, vind i Sundsvall (norrländsk vindkraft) och vind i nordvästra Tyskland, plus
-helg/röd dag. Sedan 2.7.1 får vind aldrig höja priset (ett positivt vindsamband sätts till 0), och mellandagar
-(27–30/12 och 2–5/1 på vardagar) får halva helgavdraget – jularna 2022–2025 spretade för mycket för en säkrare siffra. Dygnsformen tas från vardagar senaste 14 dygnen och helger/röda dagar senaste 28 dygnen.
-I slutprovet (de 4 sista veckorna, som inte användes för att välja något) blev felet 45 öre/kWh exkl. moms
-mot 48 för den gamla modellen och 50 för "snitt senaste 7 dygnen", och den pekade ut 2,3 av dygnets 4
-billigaste timmar (gamla 1,8). 5–6 dagar fram var den dock något sämre än både gamla modellen och 7-dygnssnittet.
-Kärnkraftsstopp (Nord Pool UMM), vatten- och kärnkraftsproduktion (eSett), solinstrålning och vind i Danmark
-testades men förbättrade inte gissningen och används inte.
+### SE3 (från 2.8.0): tre modeller och en sammanvägd
 
-**2.7.2:** Gissningen börjar vid sista kända timpriset och glider över mot modellens nivå (skillnaden klingar av
-med exp(−timmar/12), även över dygnsgränser), och språng 23→00 mellan gissade dygn begränsas till vad som är
-vanligt i verkliga priser (90:e percentilen senaste 28 dygnen). På de 16 veckorna före slutprovet sjönk felet
-för första gissade dygnet från 33,9 till 28,4 öre/kWh och kl. 00–08 från 31,8 till 19,2 öre (exkl. moms).
-Testade men inte medtagna (under 1 % skillnad): dygnsankare, löpande rättning av medelfelet och kortare
-halveringstid för prisnivån. Saknas väderprognos för ett gissat dygn visas *Väderprognos saknas – gissningen är
-bara ett snitt* med orsak och tid för nästa försök, och *Troligen billigaste dygn* döljs. Framtida väder hämtas
-först i ett litet anrop; historik bara för dygn som saknas. Nekas anropet görs nya försök efter 10, 20 och 40
-minuter och sedan varje timme, och senast hämtade prognos används under tiden. Uppföljningen visar *Gissar just
-nu i snitt X öre för högt/lågt (senaste 14 dygnen)*, testat bakåt och skarpt var för sig. Efter en uppdatering
-räknas gissningen om direkt och sidan laddas om när servern har en nyare version.
+Fliken Elpris visar fyra likadana 7-dygnsgrafer under varandra. **Sammanvägd** är det raka snittet av de modeller
+som finns just då och bestämmer alla råd (*Troligen billigaste dygn*, *Billigaste 4 timmar*, laddrådet).
+Under grafen står vilka modeller som är med. Alla fyra har samma skala när de visar samma dygn.
 
-Historiken modellen behöver och testresultaten ligger i `app/fc_se3.json` (elpriser från elprisetjustnu.se,
-väder från Open-Meteo.com, CC BY 4.0) och hämtas en gång, så att gissningen är färdigtränad direkt. Sedan
-räknas den om bara när nya priser eller nytt väder kommer, eller när dygnet byts.
+- **Modell 1** är modellen från 2.7.2, oförändrad: dygnsmedel ur de senaste 90 dygnen (halveringstid 20 dygn) med
+  temperatur i Stockholm, vind i Göteborg/Karlstad, Sundsvall och nordvästra Tyskland samt helg/röd dag, och
+  dygnsformen från vardagar (14 dygn) och helger (28 dygn). Vind får aldrig höja priset, mellandagar får halva
+  helgavdraget, starten dras till sista kända timpriset (exp(−timmar/12)) och språng vid midnatt begränsas.
+- **Modell 2** är en ridge-regression per timme (24 st) och per dygn framåt (1–6) på asinh(pris/30): senaste
+  dygnens priser, kalender och dygnsmedel av temperatur, vindkraft (100 m, omräknad till effekt) och sol i Sverige,
+  Danmark och Tyskland, både för dygnet och som skillnad mot sista kända dygnet. Halveringstid 90 dygn, högst
+  270 dygn, λ = 0,6 × viktsumman, timankare exp(−timmar/12). Varje dygn framåt tränas på väderprognoser som var
+  lika gamla då. Den tränas om när nya priser eller nytt väder kommer.
+- **Modell 3 (öppen)** är den öppna prognosen [8bitcat Elprisprognos](https://8bitcat.github.io/elprisprognos/)
+  (CC BY 4.0). Var det sista kända dygnet en gissning i filen flyttas prognosen mot det verkliga priset, annars
+  används den som den är. Filen behandlas som ren data och godkänns bara om området, enheten, antalet timmar och
+  priserna är rimliga och den är högst 48 timmar gammal.
 
-Under grafen visas *Troligen billigaste dygn* och *Billigaste 4 timmar* per dygn – med "Osäkert" när
-skillnaden är mindre än det normala felet. Kortet **Så bra har den gissat** visar gissat mot verkligt
-dygnspris senaste 4 veckorna (1, 3 eller 5 dagar i förväg) och fel per vecka i öre för ny modell, gamla
-modellen och 7-dygnssnittet samt träff på billigaste timmarna. Siffror märkta *Testat bakåt* kommer från
-testet; *Skarpt* är appens egna gissningar som sparas före kl. 13 och jämförs dag för dag. De blandas aldrig.
-Osäkerhetsbandet är så brett att verkligt pris låg inom det 80 % av timmarna i testet (70 % i slutprovet i december).
+Fel per timme i öre/kWh exkl. moms, räknat med appens egen kod och bara det som var känt kl. 13:30 varje dag:
 
-**Övriga elområden** använder den tidigare modellen: dygnsformen (vardagar senaste 14 dagarna, helger och röda
+| Dygn framåt | 1 | 3 | 5 |
+|---|---|---|---|
+| Hela 2026: modell 1 → sammanvägd | 22,4 → 20,6 | 30,5 → 28,3 | 33,3 → 32,1 |
+| 28 okt–26 dec: modell 1 → sammanvägd | 36,2 → 32,8 | 47,6 → 42,7 | 54,8 → 51,7 |
+| December: modell 1 → sammanvägd | 33,3 → 29,3 | 47,1 → 34,3 | 56,0 → 47,0 |
+
+Den öppna prognosen finns bara från slutet av oktober 2026, så före dess är den sammanvägda snittet av modell 1 och 2.
+Gissningen är osäkrast vid snabba prisfall och pristoppar och för dygn 4–6.
+
+**Bläddra bakåt.** Varje graf har knapparna ‹, *Idag* och › (håll inne för att bläddra fortare, minst 60 dygn).
+Då visas verkligt pris heldraget och gissningen streckad, även för idag och imorgon. Gissningen är den som gjordes när
+dygnet var det första okända: gissningen för 24 december gjordes 22 december ca 13:30, när priset för 23 december kom.
+Den låses då och skrivs aldrig över. Grå = *testat bakåt* (räknat i efterhand med bara det som var känt då, från
+28 oktober 2026), orange = *skarpt* (appens egna gissningar). Var en modell inte med visas *saknas*. Tryck på ett dygn för
+tid, verkligt och gissat pris, när gissningen gjordes och dygnets medelfel. Historiken hämtas först när du bläddrar.
+
+**Ladda bilen – i natt eller vänta?** Kortet överst i Elpris jämför billigaste sammanhängande timmar i natt med de
+närmaste nätterna. Kända priser används när de finns, annars den sammanvägda gissningen. Säkerheten är hur ofta rådet blev
+rätt i testet vid lika stor gissad skillnad och lika många nätter fram. Med 4 timmar och en natt till blev det rätt natt
+87 % av kvällarna 2026 och sparade 15,7 öre/kWh inkl. moms mot att alltid ladda samma kväll. Laddbehov, procent per
+timme, antal nätter, nattens tider och av/på ställs in per hus. Rådet sparas varje kväll och jämförs när priserna är
+kända. Det är bara ett råd och styr ingenting.
+
+**Så bra har den gissat** visar fel per timme, fel kl. 00–08, medelfel med tecken och träff på dygnets 4 billigaste
+timmar för den sammanvägda, modell 1–3 och 7-dygnssnittet, 1, 3 och 5 dygn framåt, senaste 14 och 30 dygnen.
+*Testat bakåt* och *Skarpt* blandas aldrig. Osäkerhetsbanden täckte 80 % av timmarna i testet.
+
+Saknas väder eller den öppna prognosen räknas gissningen på de modeller som finns, och sidan säger vad som saknas.
+Historiken ligger i `app/fc3_se3.json` (elpriser från elprisetjustnu.se, väder från Open-Meteo.com, CC BY 4.0, och
+8bitcat Elprisprognos, CC BY 4.0) och läses in en gång. `app/fc_se3.json` finns kvar för version 2.7.x.
+
+### Övriga elområden
+
+De använder den tidigare modellen: dygnsformen (vardagar senaste 14 dagarna, helger och röda
 dagar senaste 28 dagarna), en inlärd nivåskillnad helg/vardag och vind- och temperaturprognos från
 **Open-Meteo** (gratis, ingen nyckel). Röda dagar (påsk, Kristi himmelsfärd, midsommar m.fl.) samt julafton,
-midsommarafton och nyårsafton räknas som helg. Den gamla modellen räknas vidare även för SE3, som jämförelse.
+midsommarafton och nyårsafton räknas som helg.
 **Gissningen styr aldrig pumpen.**
 
 ## Historik och varningar
@@ -202,8 +222,9 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 ## Kvoter och data
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
-elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (SE3: ett gemensamt anrop för 5 orter; bara 2 dygn bakåt, äldre väder sparas; nekas anropet används sparat väder och nytt försök görs efter en timme) (de första
-dygnen hämtas även äldre priser för gissningen): cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
+elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (SE3: ett gemensamt anrop för 12 orter, högst 8 per dygn;
+nekas anropet används sparat väder och nya försök görs efter 10, 30, 90 och 180 minuter). För SE3 hämtas också den
+öppna prognosen från 10:45, högst en gång i timmen tills dagens finns och högst 8 försök per dygn. Det blir cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.
 Anropen görs från Googles servrar – din mobildata används bara när du har appen öppen.
