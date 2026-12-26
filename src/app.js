@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.9.1';
+const APP_VERSION = '2.9.2';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -188,6 +188,7 @@ const ACTIONS_ = {
   fcRun:         { fn: function (p, u) { return fc2Uses_(houseFor_(p, u).area) ? fc3Run_() : true; } },
   box:           { fn: function (p, u) { return boxView_(houseFor_(p, u)); } },
   saveBox:       { fn: function (p, u) { return saveBox_(houseFor_(p, u), p, u); } },
+  saveFolds:     { fn: function (p, u) { return saveFolds_(p, u); } },
   saveCharge:    { fn: function (p, u) { return saveCharge_(houseFor_(p, u), p, u); } },
 
   setKey:        { admin: true, fn: function (p, u) { return setKey_(p, u); } },
@@ -904,6 +905,28 @@ function plan_(H, pc) {
   return list.map(function (x, i) { return [x[0], x[1], cls[i], smartTemp_(H, caps, targetFor_(H, cls[i]))]; });
 }
 
+/** Nästa gång planen ändrar pumpens temperatur: [tid, temp], eller null. Visas i Hem. Läser bara, styr ingenting. */
+function nextChange_(H, pc, st, now) {
+  const cur = planCur_(H, pc, now); if (!cur || H.mode !== 'smart' || st.coldUntil > now || (st.remoteSince && H.respectExternal)) return null;
+  const last = st.lastApplied, hold = H.minChangeMin > 0 && st.lastChangeAt ? holdUntil_(H, st) : 0;
+  let t = last && last.on !== false && last.targetTemperature !== undefined ? Number(last.targetTemperature) : cur[3];
+  if (t !== cur[3] && hold <= now) t = cur[3];   // ändringen görs vid nästa körning, inom 5 minuter
+  const rows = plan_(H, pc).filter(function (x) { return x[0] + pc.len > now; });
+  for (let i = 0; i < rows.length; i++) {
+    const at = Math.max(rows[i][0], hold);
+    if (rows[i][3] !== t && at > now && at < rows[i][0] + pc.len) return [at, rows[i][3]];
+  }
+  return null;
+}
+
+/** Vilka rutor i Elpris som är öppna, per inloggad telefon. Sparas i sessionen, eftersom Safari raderar lagring i appens ram. */
+const FOLDS_ = ['chg', 'mer', 'mod', 'perf'];
+function saveFolds_(p, user) {
+  const s = getJson_(user.key, null); if (!s) return false;
+  s.o = FOLDS_.filter(function (k) { return Array.isArray(p.open) && p.open.indexOf(k) >= 0; }).join(',');
+  setJson_(user.key, s); return true;
+}
+
 /** Planens timme just nu, eller null om pris saknas (eller morgondagens saknas efter kl. 23). */
 function planCur_(H, pc, now) {
   if (!pc || pricesLate_(pc, now)) return null;
@@ -1023,15 +1046,17 @@ function syncPriceHist_(area, now) {
  * Väder (dygnsmedel) för 28 dygn bakåt och 7 framåt. Vid fel används senast hämtade.
  * Snålt mot Open-Meteo (som räknar långa perioder som flera anrop och delar gräns per serveradress):
  * hämtas var 3:e timme, bara 2 dygn bakåt när historiken redan finns sparad, och efter ett nekat
- * anrop väntar appen minst en timme. Vid "för många anrop" (429) görs ett nytt försök efter några sekunder.
+ * anrop görs ett nytt försök var 30:e minut, högst 16 anrop per dygn.
  */
 const WX_EVERY_MS_ = 3 * 60 * 60 * 1000;
-const WX_RETRY_MS_ = 60 * 60 * 1000;
+const WX_RETRY_MS_ = 30 * 60 * 1000;
+const WX_DAY_MAX_ = 16;   // anrop per dygn, även nekade
 function weather_(area, now) {
   const old = getJson_('wx_' + area, null);
   if (old && now - old.at < WX_EVERY_MS_ - 5 * 60 * 1000) return old;
   if (old && old.failAt && now - old.failAt < WX_RETRY_MS_) return old;
-  const today = dayKey_(now);
+  const today = dayKey_(now), n = old && old.day === today ? old.n || 0 : 0;
+  if (n >= WX_DAY_MAX_) return old;
   let have = 0;
   if (old && old.d) for (let i = 1; i <= FC_HIST_DAYS_; i++) if (old.d[dayAdd_(today, -i)]) have++;
   const past = old && have >= FC_HIST_DAYS_ - 2 ? 2 : FC_HIST_DAYS_;
@@ -1041,9 +1066,7 @@ function weather_(area, now) {
     '&hourly=temperature_2m,wind_speed_10m,wind_speed_80m&wind_speed_unit=ms&past_days=' + past +
     '&forecast_days=8&timezone=Europe%2FStockholm';
   try {
-    const get = function () { return UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } }); };
-    let r = get();
-    if (r.getResponseCode() === 429 || r.getResponseCode() >= 500) { Utilities.sleep(4000); r = get(); }
+    const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
     if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo är tillfälligt överbelastat' : 'Open-Meteo svarade ' + r.getResponseCode());
     let j = JSON.parse(r.getContentText());
     if (!Array.isArray(j)) j = [j];
@@ -1069,13 +1092,13 @@ function weather_(area, now) {
     const all = {};
     if (old && old.d) Object.keys(old.d).forEach(function (k) { if (k >= keep && k < today) all[k] = old.d[k]; });
     Object.keys(d).forEach(function (k) { if (k >= keep) all[k] = d[k]; });
-    const wx = { at: now, d: all };
+    const wx = { at: now, d: all, day: today, n: n + 1 };
     setJson_('wx_' + area, wx);
     return wx;
   } catch (e) {
     const err = cleanErr_(e);
-    if (old) { old.failAt = now; old.err = err; setJson_('wx_' + area, old); return old; }
-    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err });
+    if (old) { old.failAt = now; old.err = err; old.day = today; old.n = n + 1; setJson_('wx_' + area, old); return old; }
+    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err, day: today, n: 1 });
     return { at: 0, d: {}, err: err };
   }
 }
@@ -1264,6 +1287,7 @@ function fcKey_(area, now) {
 function weatherDue_(area, now) {
   const wx = getJson_('wx_' + area, null);
   if (!wx) return true;
+  if (wx.day === dayKey_(now) && wx.n >= WX_DAY_MAX_) return false;
   if (wx.failAt && wx.failAt > wx.at) return now - wx.failAt >= WX_RETRY_MS_;
   return now - wx.at >= WX_EVERY_MS_ - 5 * 60 * 1000;
 }
@@ -1706,7 +1730,8 @@ const F3_LOCK_DAYS_ = 100;        // så långt bakåt går det att bläddra
 const F3_SER_ = ['s', 'm1', 'm2', 'm3'];   // sammanvägd (bestämmer alla råd), modell 1, 2 och 3. Modell 4 sparas för sig (f3c_SE3) så att 2.8.1 kan läsa resten.
 const F3_ALL_ = F3_SER_.concat(['m4']);
 const F3_LEADS_ = [1, 3, 5];
-const F3_WX_MAX_ = 8;             // väderanrop per dygn, även nekade
+const F3_WX_MAX_ = 16;            // väderanrop per dygn, även nekade
+const F3_WX_OLD_ = 24 * HOUR_;    // äldre väder än så: den sammanvägda räknar bara med modell 3 och 4
 const F3_OPEN_FROM_ = '10:45';
 const F3_OPEN_MAX_ = 8;           // försök per dygn
 const F3_OPEN_AGE_ = 48 * HOUR_;
@@ -1854,7 +1879,7 @@ function fetchWx3_() {
   return out;
 }
 
-/** Hämtar väder var 3:e timme. Efter ett nekat anrop: 10, 30, 90 och sedan 180 minuter. Aldrig fler än 8 anrop per dygn. */
+/** Hämtar väder var 3:e timme. Efter ett nekat anrop: nytt försök var 30:e minut. Aldrig fler än 16 anrop per dygn. */
 function fc3Weather_(st, now) {
   const w = st.wx = st.wx || { at: 0, d: {} }, today = dayKey_(now);
   if (w.day !== today) { w.day = today; w.n = 0; }
@@ -1870,7 +1895,7 @@ function fc3Weather_(st, now) {
     w.d = f.m2; w.at = now; w.fails = 0; w.err = ''; w.next = now + WX_EVERY_MS_;
   } catch (e) {
     w.fails = (w.fails || 0) + 1; w.err = cleanErr_(e).slice(0, 200);
-    w.next = now + ([10, 30, 90][w.fails - 1] || 180) * 60 * 1000;
+    w.next = now + WX_RETRY_MS_;
   }
   if (w.n >= F3_WX_MAX_) w.next = Math.max(w.next, localMid_(dayAdd_(today, 1)));
 }
@@ -2034,7 +2059,7 @@ function fc3Update_(now) {
     fc3Load_(st, now); fc3Weather_(st, now); fc3Open_(st, now);
     const pc = readPrices_('SE3');
     const last = hasDay_(pc, tomorrow) ? tomorrow : hasDay_(pc, today) ? today : '';
-    const key = [today, last, st.wx.at, st.open ? st.open.at : 0, st.file || '', APP_VERSION].join('|');
+    const key = [today, last, st.wx.at, st.open ? st.open.at : 0, st.file || '', APP_VERSION, now - (st.wx.at || 0) > F3_WX_OLD_ ? 'v' + (st.open && now - st.open.at <= F3_OPEN_AGE_ ? 1 : 0) : ''].join('|');
     if (st.fill && st.fill.day !== today) st.fill = null;
     const filling = st.fill && st.fill.miss && st.fill.n < 30;   // priser som saknas hämtas i små omgångar
     if (key !== st.key || filling) { fc3Compute_(st, now, today); st.key = key; }
@@ -2068,7 +2093,14 @@ function fc3Compute_(st, now, today) {
   const op = st.open && now - st.open.at <= F3_OPEN_AGE_ ? st.open : null;
   const m3 = run('m3', function () { return m3Predict_(op, P, K, 6); }, !st.open ? 'öppna prognosen är inte hämtad än' : !op ? 'öppna prognosen är äldre än 48 timmar' : 'dygnet finns inte i öppna prognosen');
   const m4 = run('m4', function () { return m3Predict_(op && op.c ? { kt: op.kt, d: op.c } : null, P, K, 6); }, !st.open || op && op.c === undefined ? 'Chronos är inte hämtad än' : !op ? 'Chronos är äldre än 48 timmar' : 'Chronos saknas i dagens fil');
-  const p = { s: mixPredict_([m1, m2, m3, m4], K, 6), m1: m1, m2: m2, m3: m3, m4: m4 };
+  // Gammalt väder (över 24 timmar): bara modell 3 och 4 räknas. Dygn som ingen av dem har får modell 1 och 2, hellre än inget.
+  const oldWx = now - (st.wx.at || 0) > F3_WX_OLD_, open34 = mixPredict_([m3, m4], K, 6), t0 = dayAdd_(K, 1);
+  const p = { s: mixPredict_([m1, m2, m3, m4], K, 6), m1: m1, m2: m2, m3: m3, m4: m4 }; let old = null;
+  if (oldWx) {
+    old = { at: st.wx.at || 0, only: open34[t0] ? 1 : 0, d: [] };
+    Object.keys(p.s).forEach(function (k) { if (open34[k]) p.s[k] = open34[k]; else old.d.push(k); });
+    if (old.only) ['m1', 'm2'].forEach(function (m) { if (!why[m]) why[m] = 'vädret är äldre än 24 timmar'; });
+  }
   if (!p.s[dayAdd_(K, 1)]) { st.err = have < 14 ? 'Prishistoriken hämtas fortfarande' : 'Väderhistorik saknas'; st.errAt = now; }
   else { st.err = ''; }
 
@@ -2089,7 +2121,7 @@ function fc3Compute_(st, now, today) {
   // Det som sidan visar utan att läsa historiken.
   const bias = function (ev) { const ks = Object.keys(ev).sort().slice(-14).filter(function (k) { return ev[k][0] && ev[k][0][0]; }); return ks.length >= 3 ? [r1_(ks.reduce(function (s, k) { return s + ev[k][0][0][2]; }, 0) / ks.length / 10), ks.length] : null; };
   const eff = {}; if (info.fit) FC2_OPT_.vars.concat(['off']).forEach(function (v, j) { eff[v] = r1_(info.fit.b[j] / info.fit.sd[j]); });
-  setJson_('f3v_SE3', { ver: APP_VERSION, at: now, K: K, p: p, why: why, miss: info.missing || [], eff: eff, n: info.n || 0, trained: K,
+  setJson_('f3v_SE3', { ver: APP_VERSION, at: now, K: K, p: p, why: why, old: old, miss: info.missing || [], eff: eff, n: info.n || 0, trained: K,
     open: op ? { at: op.at, m: op.m } : null, sum: { b: fc3Sum_(E.b), s: fc3Sum_(E.s) }, bias: { b: bias(E.b), s: bias(E.s) } });
 }
 
@@ -2185,9 +2217,9 @@ function fc3View_(H, pc, now) {
   const days = []; for (let i = 0; i < FC_DAYS_; i++) { const d = dayAdd_(today, i); if (!out.known[d]) days.push(d); }
   F3_ALL_.forEach(function (s) { out.p[s] = {}; days.forEach(function (d) { if (v.p[s] && v.p[s][d]) out.p[s][d] = v.p[s][d].map(sh); }); });
   // Råden bygger på den sammanvägda.
-  const byDay = {}, w = st.wx || {}; let noWx = !w.at;
+  const byDay = {}, w = st.wx || {}; const old = v.old || null; let noWx = !w.at && !(old && old.only);
   Object.keys(out.known).forEach(function (d) { byDay[d] = { h: out.known[d], g: false, lead: 0 }; });
-  days.forEach(function (d) { if (out.p.s[d]) { byDay[d] = { h: out.p.s[d], g: true, lead: Math.min(6, Math.max(1, dayDiff_(v.K, d))) }; if (v.miss.indexOf(d) >= 0) noWx = true; } });
+  days.forEach(function (d) { if (out.p.s[d]) { byDay[d] = { h: out.p.s[d], g: true, lead: Math.min(6, Math.max(1, dayDiff_(v.K, d))) }; if (v.miss.indexOf(d) >= 0 && !(old && old.d.indexOf(d) < 0)) noWx = true; } });
   const dayErr = x ? x.dayErr : [], hourAbs = x ? x.hourAbs : [];
   const cand = Object.keys(byDay).filter(function (d) { return d > today; })
     .map(function (d) { return { d: d, m: mean24_(byDay[d].h), e: byDay[d].g ? (dayErr[byDay[d].lead] || 0) * k : 0 }; }).sort(function (a, b) { return a.m - b.m; });
@@ -2208,7 +2240,12 @@ function fc3View_(H, pc, now) {
   out.sum = { b: scale(v.sum.b), s: scale(v.sum.s) };
   out.bias = { b: v.bias.b ? [r1_(v.bias.b[0] * k), v.bias.b[1]] : null, s: v.bias.s ? [r1_(v.bias.s[0] * k), v.bias.s[1]] : null };
   const next = ' Nytt försök ' + (w.next > now ? 'kl. ' + fmtWhen_(w.next) : 'inom 5 minuter') + '.';
-  if (noWx || v.why.m2 === 'väderprognos saknas') out.wxNote = 'Väderprognos saknas' + (w.at ? ' för en del av dygnen' : ' – gissningen är bara ett snitt av tidigare dygn') + (w.err ? ' (' + w.err + ')' : '') + '.' + next;
+  if (old) {
+    const from = w.at ? 'Vädret är från ' + fmtWhen_(w.at) + (w.err ? ' (' + w.err + ')' : '') + '. ' : 'Väderprognos saknas' + (w.err ? ' (' + w.err + ')' : '') + '. ';
+    out.old = old.only ? 1 : 2;
+    out.wxNote = old.only ? from + 'Sammanvägd räknar bara med ' + (v.why.m3 ? 'modell 4' : v.why.m4 ? 'modell 3' : 'modell 3 och 4') + ' tills nytt väder kommer' + (old.d.length ? ', men de sista dygnen kommer från modell 1 och 2 med gammalt väder' : '') + '.' + next
+      : 'Varning: gissningen är osäker. ' + from + 'Modell 3 och 4 saknas också, så modell 1 och 2 används ' + (w.at ? 'med det gamla vädret.' : 'utan väder.') + next;
+  } else if (noWx || v.why.m2 === 'väderprognos saknas') out.wxNote = 'Väderprognos saknas' + (w.at ? ' för en del av dygnen' : ' – gissningen är bara ett snitt av tidigare dygn') + (w.err ? ' (' + w.err + ')' : '') + '.' + next;
   else if (w.err && now - w.at > 6 * HOUR_) out.wxNote = w.err + ' – väder från ' + fmtWhen_(w.at) + ' används.' + next;   // ett enstaka nekat anrop syns inte
   if (st.ot && st.ot.err && (v.why.m3 || v.why.m4)) out.openErr = st.ot.err;
   return out;
@@ -3491,6 +3528,7 @@ function status_(user, p) {
     house: '', configured: false, cfg: Object.assign({}, g), caps: {},
     state: {}, pod: null, podErr: '', plan: [], len: 3600000, priceErr: '', now: null, desired: null
   };
+  out.folds = String((getJson_(user.key, null) || {}).o || '');
   if (user.a) {
     out.triggers = triggerInfo_();
     const latest = getJson_('latest', null);
@@ -3523,6 +3561,7 @@ function status_(user, p) {
     const plan = plan_(H, pc);
     out.plan = plan.filter(function (x) { return dayKey_(x[0]) >= todayKey; });
     out.now = planCur_(H, pc, now);
+    if (out.configured) out.next = nextChange_(H, pc, st, now);
   }
   try { out.fc = forecastView_(H, pc, now); } catch (e) { out.fc = { pts: [], err: [null, null, null], weeks: [], note: cleanErr_(e) }; }
   const late = pricesLate_(pc, now);
@@ -3774,6 +3813,7 @@ button:disabled{opacity:.5}
 .tbl{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}.tbl th{font-weight:600;color:var(--mut);font-size:12px;text-align:right;padding:4px 2px}.tbl td{text-align:right;padding:5px 2px;border-top:1px solid var(--line)}.tbl th:first-child,.tbl td:first-child{text-align:left}
 h3.tag{font-size:13px;margin:16px 0 6px;display:inline-block;padding:3px 9px;border-radius:999px;background:var(--bg);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}h3.tag.skarp{background:#ea580c22;color:#ea580c}
 .cheaph li{padding:8px 0}.chp{text-align:right}@media(max-width:350px){.cheaph li span:first-child{flex:none;min-width:0;width:4.2em}.cheaph .chp{flex:none}}.chp b{display:inline-block;color:#fff;border-radius:8px;padding:4px 9px;font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}.chp small{display:block;color:var(--mut);font-size:12px;margin-top:2px}.cheaph li span:first-child{min-width:5.5em}
+.foldc{padding:0}.foldb{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;color:var(--fg);font-weight:400;padding:14px 16px;min-height:52px;border-radius:var(--r)}.foldt{flex:1;min-width:0}.foldt b{display:block;font-size:17px;line-height:1.3}.foldt span{display:block;color:var(--mut);font-size:14px;margin-top:3px}.folda{width:22px;height:22px;flex:none;color:var(--mut)}.on>.foldb .folda{transform:rotate(180deg)}.foldw{width:22px;height:22px;flex:none;color:var(--warn)}.foldc>.foldx{padding:0 16px 16px}.foldx>p:first-child{margin-top:0!important}.foldi{border-top:1px solid var(--line);margin:12px -16px -16px}.foldi .foldt b{font-size:16px;font-weight:600}.foldi>.foldx{padding:0 16px 16px}.foldg+.foldg{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
 .bxh{margin:20px 0 6px;padding-top:14px;border-top:1px solid var(--line)}h3{font-size:16px}h3.bxh{margin-bottom:6px}.fsh.bxh h3{margin:0}.bxt td,.bxt th{padding-left:6px}.bxt td{vertical-align:top;line-height:1.35}.bxs{font-size:17px;font-weight:600;line-height:1.35;margin:0 0 6px}.bxg{touch-action:pan-y;-webkit-user-select:none;user-select:none}.bxl li{display:flex;justify-content:space-between;gap:12px;line-height:1.35}.bxl b{text-align:right;white-space:nowrap}.bxl small{color:var(--mut);font-size:13px}.bxd summary{padding:12px 0;font-weight:600;color:var(--acc)}.bxo{border:1px solid var(--line);border-radius:12px;padding:4px 12px 6px;margin:10px 0}
 .errrow{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.errrow div{display:flex;flex-direction:column}.errrow b{font-size:17px}
 .housebar{margin:0 0 14px}.housebar button{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -3828,6 +3868,24 @@ if (BOOT.k) T = BOOT.k;
 var S = { tab: 'home', st: null, draft: null, guide: null, timer: null, house: '' };
 try { S.house = localStorage.getItem('vp_house') || ''; } catch (e) {}
 
+/* Rutor som går att fälla ihop. Stängda från början. Minns per telefon: i sidans lagring, och hos servern eftersom Safari rensar den. */
+var OPEN = null;
+function foldSet(s) { OPEN = {}; String(s || '').split(',').forEach(function (k) { if (k) OPEN[k] = 1; }); }
+try { var o0 = localStorage.getItem('vp_open'); if (o0 !== null) foldSet(o0); } catch (e) {}
+function foldTap(id) {
+  if (!OPEN) OPEN = {}; if (OPEN[id]) delete OPEN[id]; else OPEN[id] = 1;
+  if (id === 'chg') S.chgEdit = false;
+  var l = Object.keys(OPEN); try { localStorage.setItem('vp_open', l.join(',')); } catch (e) {}
+  clearTimeout(S.foldT); S.foldT = setTimeout(function () { call('saveFolds', { open: Object.keys(OPEN) }).catch(function () {}); }, 800);
+  viewPrices(); var b = $('fold_' + id); if (b) b.focus({ preventScroll: true });
+}
+/* title/sub: raden när den är stängd. head: rubriken när den är öppen. body: funktion, körs bara när rutan är öppen. inner: utan eget kort. */
+function fold(id, head, title, sub, body, inner, warn) {
+  var on = !!(OPEN && OPEN[id]);
+  return '<div class="' + (inner ? 'foldi' : 'card foldc') + (on ? ' on' : '') + '"><button class="foldb" id="fold_' + id + '" aria-expanded="' + on + '" onclick="foldTap(\'' + id + '\')"><span class="foldt"><b>' + (on ? head : title) + '</b>' +
+    (!on && sub ? '<span>' + sub + '</span>' : '') + '</span>' + (warn ? '<svg class="foldw" viewBox="0 0 24 24" role="img" aria-label="Varning"><path d="M12 3L1.8 21h20.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v5M12 17.6v.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>' : '') +
+    '<svg class="folda" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>' + (on ? '<div class="foldx">' + body() + '</div>' : '') + '</div>';
+}
 function store(t) { T = t; try { if (t) localStorage.setItem('vp_token', t); else localStorage.removeItem('vp_token'); } catch (e) {} }
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
@@ -3957,7 +4015,7 @@ function refresh(btn) {
   return p.then(function (st) {
     // Servern har en nyare version än sidan: ladda om sidan automatiskt (en gång).
     if (BOOT.v && st.version && st.version !== BOOT.v && !S.reloading) { S.reloading = true; autoReload(); }
-    S.st = st; S.stAt = Date.now(); fcStart();
+    S.st = st; S.stAt = Date.now(); if (!OPEN) foldSet(st.folds); fcStart();
     if (st.house && st.house !== S.house) { S.house = st.house; try { localStorage.setItem('vp_house', st.house); } catch (e) {} }
     if (!S.draftDirty) { S.draft = null; S.tdraft = null; }
     if (st.me.a && st.needsSetup && !S.guide) S.guide = { step: 1 };
@@ -4098,6 +4156,7 @@ function modeControl(st) {
   }
   if (st.desired && c.mode !== 'manual') h += '<p style="margin:8px 0 0"><b>' + esc(st.desired.why) + '</b> → ' + esc(st.desired.text) +
     (st.desired.want != null ? ' <span class="mut">(pumpen klarar inte ' + deg(st.desired.want) + '°)</span>' : '') + '</p>';
+  if (st.next && c.mode === 'smart') h += '<p class="mut" style="margin:4px 0 0">Nästa ändring: ' + deg(st.next[1]) + '° ' + (dayK(st.next[0]) === dayK(Date.now()) ? '' : 'imorgon ') + 'kl. ' + fmtT(st.next[0]).replace(/:00$/, '') + '</p>';
   return h;
 }
 
@@ -4467,15 +4526,9 @@ function viewPrices() {
   if (!Object.keys(groups).some(function (k) { return k !== today; })) h += '<p class="mut">Morgondagens priser visas när de finns, från kl. 13:30.</p>';
   h += fcCard(st);
   if (st.priceFetched) h += '<p class="mut small">Elpriset hämtades senast ' + fmtDT(st.priceFetched) + '. Morgondagens priser hämtas från kl. 13:30 (nytt försök var 15:e minut tills de finns).</p>';
-  var now = Date.now();
-  var rows = st.plan.filter(function (x) { return x[0] + st.len > now; }).slice(0, st.len < 3600000 ? 96 : 30);
-  h += '<div class="card"><h2>Plan</h2><ul class="list">' + rows.map(function (x) {
-    return '<li class="row between"><span>' + (dayK(x[0]) === today ? '' : 'imorgon ') + fmtT(x[0]) + '</span><span>' + kr(x[1]) + ' kr</span>' +
-      '<span><span class="pill ' + CLS[x[2]][1] + '">' + CLS[x[2]][0] + '</span></span><span style="text-align:right">' + deg(x[3]) + '°</span></li>';
-  }).join('') + '</ul><p class="mut small">Måltemperatur gäller i läget Elpris.</p></div>';
   render(h, true);
   if (st.fc && st.fc.v3 && st.fc.K) {
-    if (FCH.house && FCH.house !== st.house) FO = { s: 0, m1: 0, m2: 0, m3: 0 };
+    if (FCH.house && FCH.house !== st.house) FO = { s: 0, m1: 0, m2: 0, m3: 0, m4: 0 };
     FS.forEach(function (f) { if (FO[f[0]]) fsLoad(); fsDraw(f[0]); });
   }
 }
@@ -4763,9 +4816,9 @@ function fsLoad() {
   call('fcHistory').then(function (r) { if (FCH.key === k) { FCH.data = r; FCH.busy = false; all(); } })
     .catch(function (e) { if (FCH.key === k) { FCH.key = ''; FCH.busy = false; FCH.err = e.message; all(); } });
 }
-function fsCard(f, extra) {
+function fsCard(f, extra, inner) {
   var key = f[0], b = function (dir, txt, lab) { return '<button class="sec' + (dir ? ' ar' : '') + '"' + (dir ? ' aria-label="' + lab + '" onpointerdown="fsHold(\'' + key + '\',' + dir + ')"' : '') + ' onclick="fsTap(\'' + key + '\',' + dir + ')">' + txt + '</button>'; };
-  return '<div class="card"><div class="fsh"><h2>' + f[1] + '</h2><div class="fsn" id="nav_' + key + '">' + b(1, '‹', 'Ett dygn bakåt') + b(0, 'Idag') + b(-1, '›', 'Ett dygn framåt') + '</div></div>' +
+  return '<div class="' + (inner ? 'foldg' : 'card') + '"><div class="fsh"><h2>' + f[1] + '</h2><div class="fsn" id="nav_' + key + '">' + b(1, '‹', 'Ett dygn bakåt') + b(0, 'Idag') + b(-1, '›', 'Ett dygn framåt') + '</div></div>' +
     '<div class="fst3" id="tip_' + key + '"></div><div id="fs_' + key + '"></div><div class="legend" id="leg_' + key + '" style="flex-wrap:wrap;row-gap:4px"></div>' + (extra || '') + '</div>';
 }
 function fcBusyTxt(fc) {
@@ -4808,17 +4861,33 @@ function fc3Cards(fc) {
     }).join('') + '</ul>';
   }
   x += '<p class="mut small">Snittet av modellerna nedan, och det som alla råd bygger på. Räknas om när nya priser eller nytt väder kommer' + (fc.at ? ' (senast ' + fmtDT(fc.at) + ')' : '') + '. Gissningen styr aldrig pumpen.</p>';
-  h += fsCard(FS[0], x);
-  var e = fc.eff || {}, sg = function (v, inv) { if (v == null) return '–'; var y = inv ? -v : v; return (y < 0 ? '−' : '+') + String(Math.abs(Math.round(y * 10) / 10)).replace('.', ','); }, w = fc.why || {};
-  var no = function (m) { return w[m] ? '<p class="mut" style="margin:10px 0 0">Saknas just nu: ' + esc(w[m]) + '.' + ((m === 'm3' || m === 'm4') && fc.openErr ? ' <span class="small">(' + esc(fc.openErr) + ')</span>' : '') + '</p>' : ''; };
-  h += fsCard(FS[1], no('m1') + '<p class="mut small">Samma modell som i 2.7.2: dygnsmedel senaste 90 dygnen, dygnsform för vardag och helg, och väder.' +
-    (fc.eff ? ' Inlärt just nu (öre/kWh i dygnets snitt, exkl. moms): 1° kallare i Stockholm ' + sg(e.tS, true) + ', 1 m/s mer vind i Göteborg/Karlstad ' + sg(e.wS) + ', i Sundsvall ' + sg(e.wN) + ', i Nordtyskland ' + sg(e.wDE) + ', helg eller röd dag ' + sg(e.off) + '.' : '') + '</p>');
-  h += fsCard(FS[2], no('m2') + '<p class="mut small">Räknar varje timme för sig med priser, kalender, temperatur, vind och sol i Sverige, Danmark och Tyskland senaste 270 dygnen. Väder från <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0).</p>');
-  h += fsCard(FS[3], no('m3') + '<p class="mut small">Källa: <a href="https://8bitcat.github.io/elprisprognos/" target="_blank" rel="noopener">8bitcat Elprisprognos</a> (CC BY 4.0), här justerad mot det senaste kända priset.' + (fc.open ? ' Prognosen gjordes ' + fmtDT(fc.open.at) + '.' : '') + '</p>');
-  h += fsCard(FS[4], no('m4') + '<p class="mut small">Chronos-2 från Amazon, en färdigtränad AI för tidsserier. Räknas ut varje dag av <a href="https://8bitcat.github.io/elprisprognos/" target="_blank" rel="noopener">8bitcat Elprisprognos</a> (CC BY 4.0), här justerad mot det senaste kända priset.' + (fc.open ? ' Prognosen gjordes ' + fmtDT(fc.open.at) + '.' : '') + '</p>');
+  var cdy = fc.cheapDay, low = function (s) { return esc(s.charAt(0).toLowerCase() + s.slice(1)); }, line = 'Modeller och billigaste timmar';
+  if (cdy) line = 'Billigast: ' + (cdy.sure ? (cdy.g ? 'troligen ' : '') + low(dayName(cdy.ms)) + ', ' + caKr(cdy.avg, cdy.g) : 'osäkert, ' + low(dayName(cdy.ms)) + ' eller ' + low(dayName(cdy.alt)));
+  if (fc.old === 2) line = 'Osäkert: gammalt väder';
+  h += fsCard(FS[0], fold('mer', 'Mer om gissningen', 'Mer om gissningen', line, function () { return x; }, true, !!fc.wxNote));
+  h += fold('mod', 'De fyra modellerna', 'De fyra modellerna', 'Modell 1–4, var sin graf', function () { return modelCards(fc); });
   return h + perfCard(fc);
 }
+function modelCards(fc) {
+  var h = '';
+  var e = fc.eff || {}, sg = function (v, inv) { if (v == null) return '–'; var y = inv ? -v : v; return (y < 0 ? '−' : '+') + String(Math.abs(Math.round(y * 10) / 10)).replace('.', ','); }, w = fc.why || {};
+  var no = function (m) { return w[m] ? '<p class="mut" style="margin:10px 0 0">' + (Object.keys(fc.p[m] || {}).length ? 'Inte med i Sammanvägd: ' : 'Saknas just nu: ') + esc(w[m]) + '.' + ((m === 'm3' || m === 'm4') && fc.openErr ? ' <span class="small">(' + esc(fc.openErr) + ')</span>' : '') + '</p>' : ''; };
+  h += fsCard(FS[1], no('m1') + '<p class="mut small">Samma modell som i 2.7.2: dygnsmedel senaste 90 dygnen, dygnsform för vardag och helg, och väder.' +
+    (fc.eff ? ' Inlärt just nu (öre/kWh i dygnets snitt, exkl. moms): 1° kallare i Stockholm ' + sg(e.tS, true) + ', 1 m/s mer vind i Göteborg/Karlstad ' + sg(e.wS) + ', i Sundsvall ' + sg(e.wN) + ', i Nordtyskland ' + sg(e.wDE) + ', helg eller röd dag ' + sg(e.off) + '.' : '') + '</p>', true);
+  h += fsCard(FS[2], no('m2') + '<p class="mut small">Räknar varje timme för sig med priser, kalender, temperatur, vind och sol i Sverige, Danmark och Tyskland senaste 270 dygnen. Väder från <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0).</p>', true);
+  h += fsCard(FS[3], no('m3') + '<p class="mut small">Källa: <a href="https://8bitcat.github.io/elprisprognos/" target="_blank" rel="noopener">8bitcat Elprisprognos</a> (CC BY 4.0), här justerad mot det senaste kända priset.' + (fc.open ? ' Prognosen gjordes ' + fmtDT(fc.open.at) + '.' : '') + '</p>', true);
+  h += fsCard(FS[4], no('m4') + '<p class="mut small">Chronos-2 från Amazon, en färdigtränad AI för tidsserier. Räknas ut varje dag av <a href="https://8bitcat.github.io/elprisprognos/" target="_blank" rel="noopener">8bitcat Elprisprognos</a> (CC BY 4.0), här justerad mot det senaste kända priset.' + (fc.open ? ' Prognosen gjordes ' + fmtDT(fc.open.at) + '.' : '') + '</p>', true);
+  return h;
+}
 function perfCard(fc) {
+  var su = fc.sum || {}, N = S.fcN === 30 ? 1 : 0, line = 'Första siffran kommer om ett par dygn';
+  [['s', 1, ''], ['b', 1, ' (testat bakåt)'], ['s', 0, ''], ['b', 0, ' (testat bakåt)']].some(function (q) {
+    var r = su[q[0]] && su[q[0]].t[N][q[1]][0]; if (!r || r[4] < 3) return false;
+    line = 'Fel ' + oreTxt(r[0]) + ' öre, ' + (q[1] ? '3' : '1') + ' dygn fram' + q[2]; return true;
+  });
+  return fold('perf', 'Så bra har den gissat', 'Så bra har den gissat', line, function () { return perfBody(fc); });
+}
+function perfBody(fc) {
   var L = S.fcLead || 1, li = { 1: 0, 3: 1, 5: 2 }[L], N = S.fcN === 30 ? 1 : 0, nm = ['Sammanvägd', 'Modell 1', 'Modell 2', 'Modell 3', 'Modell 4', 'Snitt 7 dygn'];
   var seg = function (n, list, on, set) { return '<div class="seg" style="grid-template-columns:repeat(' + n + ',1fr);margin-bottom:8px">' + list.map(function (q) { return '<button class="' + (q[0] === on ? 'on' : '') + '" onclick="S.' + set + '=' + q[0] + ';viewPrices()">' + q[1] + '</button>'; }).join('') + '</div>'; };
   var sgn = function (v) { var r = Math.round(v); return (r > 0 ? '+' : r < 0 ? '−' : '±') + Math.abs(r); };
@@ -4832,10 +4901,10 @@ function perfCard(fc) {
       }).join('') + '</table>';
   };
   var su = fc.sum || {};
-  return '<div class="card"><h2>Så bra har den gissat</h2>' + seg(3, [[1, '1 dygn fram'], [3, '3 dygn'], [5, '5 dygn']], L, 'fcLead') + seg(2, [[14, 'Senaste 14'], [30, 'Senaste 30']], N ? 30 : 14, 'fcN') +
+  return seg(3, [[1, '1 dygn fram'], [3, '3 dygn'], [5, '5 dygn']], L, 'fcLead') + seg(2, [[14, 'Senaste 14'], [30, 'Senaste 30']], N ? 30 : 14, 'fcN') +
     '<h3 class="tag skarp">Skarpt</h3>' + (su.s ? tab(su.s) : '<p class="mut small" style="margin:0">Börjar räknas nu. Varje dag sparas gissningen när morgondagens pris kommer, och jämförs när facit finns. Första siffran kommer om ett par dygn.</p>') +
     '<h3 class="tag">Testat bakåt</h3>' + (su.b ? tab(su.b) : '<p class="mut small" style="margin:0">Hämtas …</p>') +
-    '<p class="mut small" style="margin:10px 0 0">Fel = snittfel per timme i öre/kWh. 00–08 = samma sak på natten. Medelfel: + betyder att den gissat för högt, − för lågt. Träff = hur många av dygnets 4 billigaste timmar den pekade ut.</p></div>';
+    '<p class="mut small" style="margin:10px 0 0">Fel = snittfel per timme i öre/kWh. 00–08 = samma sak på natten. Medelfel: + betyder att den gissat för högt, − för lågt. Träff = hur många av dygnets 4 billigaste timmar den pekade ut.</p>';
 }
 function biasTxt(v, what) {
   var r = Math.round(v);
@@ -4859,12 +4928,23 @@ function hh(ms) { return fmtT(ms).slice(0, 2); }
 function span(q) { var t = hh(q.t); return 'kl. ' + hh(q.s) + '–' + (t === '00' ? '24' : t); }
 function krTxt(v) { return (v >= 10 ? String(Math.round(v)) : v.toFixed(1).replace('.0', '').replace('.', ',')) + '&nbsp;kr'; }
 function chgCard(st) {
+  var c = st.fc && st.fc.chg; if (!c) return '';
+  var q = c.i >= 0 ? c.nights[c.i] : null, t = 'Ladda bilen', s = st.fc.busy ? 'Räknar …' : 'Elpris saknas just nu';
+  if (q) {
+    var a = chgAlt(c), small = c.diff !== null && c.diff < 5, d = Math.round(c.diff || 0);
+    t = small ? 'Ladda när det passar' : 'Ladda ' + esc(nightName(q, 1)) + ' ' + span(q);
+    s = small ? 'Bara ' + d + ' öre skiljer mellan nätterna' : (q.g ? 'ca ' : '') + krp(q.p) + ' kr' + (c.diff !== null && a ? ', ' + d + ' öre billigare än ' + esc(nightName(a, 1)) : '');
+  }
+  return fold('chg', 'Ladda bilen – i natt eller vänta?', t, s, function () { return chgBody(st); });
+}
+function chgAlt(c) { return c.i ? c.nights[0] : c.sure ? c.nights[c.sure[3]] : c.nights.slice(1).filter(function (x) { return x.p !== null; }).sort(function (a, b) { return a.p - b.p; })[0]; }
+function chgBody(st) {
   var c = st.fc && st.fc.chg, cf = st.cfg; if (!c) return '';
-  var h = '<div class="card"><h2>Ladda bilen – i natt eller vänta?</h2>', q = c.i >= 0 ? c.nights[c.i] : null, small = c.diff !== null && c.diff < 5, d = c.diff === null ? 0 : Math.round(c.diff);
-  if (S.chgEdit) return h + chgForm(cf) + '<div class="row"><button class="sec full" onclick="S.chgEdit=false;viewPrices()">Avbryt</button><button class="full" onclick="saveChg(this)">Spara</button></div></div>';
+  var h = '', q = c.i >= 0 ? c.nights[c.i] : null, small = c.diff !== null && c.diff < 5, d = c.diff === null ? 0 : Math.round(c.diff);
+  if (S.chgEdit) return h + chgForm(cf) + '<div class="row"><button class="sec full" onclick="S.chgEdit=false;viewPrices()">Avbryt</button><button class="full" onclick="saveChg(this)">Spara</button></div>';
   if (!q) h += '<p>' + (st.fc.busy ? '<span class="spin"></span> Räknar …' : 'Elpris för ' + esc(c.nights.length ? nightName(c.nights[0], 1) : 'i natt') + ' saknas just nu. Rådet kommer när priset finns.') + '</p>';
   else {
-    var alt = c.i ? c.nights[0] : c.sure ? c.nights[c.sure[3]] : c.nights.slice(1).filter(function (x) { return x.p !== null; }).sort(function (a, b) { return a.p - b.p; })[0];
+    var alt = chgAlt(c);
     h += '<p class="adv">' + (small ? 'Spelar ingen roll, ladda när det passar' : c.i ? 'Vänta till ' + esc(nightName(q, 1)) + ', ' + span(q) : 'Ladda ' + esc(nightName(q, 1)) + (q.now ? ' ' : ', ') + span(q)) + '</p>';
     if (c.diff !== null && alt) h += '<p style="margin:0">' + (small ? 'Bara ' + d + ' öre/kWh skiljer mellan nätterna, ungefär ' + krTxt(c.kr) + '.' : '<b>' + d + ' öre/kWh</b> billigare än ' + esc(nightName(alt, 1)) + ', ungefär <b>' + krTxt(c.kr) + '</b>.') + '</p>';
     if (c.diff !== null && !small) h += '<p class="mut" style="margin:4px 0 0">Säkerhet: ' + (c.sure && c.sure[0] >= 20 ? 'rätt natt ' + Math.round(c.sure[1] / c.sure[0] * 100) + ' % av gångerna i testet (' + c.sure[1] + ' av ' + c.sure[0] + ' liknande fall).' : '<b>Osäkert</b>, för få liknande fall i testet.') + '</p>';
@@ -4882,7 +4962,7 @@ function chgCard(st) {
     : '<span class="mut">Rätt natt: räknas från och med ikväll. Rådet sparas varje kväll och jämförs när priserna är kända.</span>') + '</p>' +
     '<div class="row between" style="margin-top:8px"><span class="mut small" style="flex:3">Ladda ' + deg(cf.chgNeed) + ' % med ' + deg(cf.chgRate) + ' % i timmen = ' + c.need + (c.need > 1 ? ' timmar' : ' timme') + ', natt kl. ' + pad2(c.from) + '–' + pad2(c.to) + '. Bara ett råd, styr ingenting.</span>' +
     '<button class="sec" style="flex:1" onclick="S.chgEdit=true;viewPrices()">Ändra</button></div>';
-  return h + '</div>';
+  return h;
 }
 function hourSel(id, v) { var o = ''; for (var i = 0; i < 24; i++) o += '<option value="' + i + '"' + (i === Number(v) ? ' selected' : '') + '>' + pad2(i) + ':00</option>'; return '<select id="' + id + '">' + o + '</select>'; }
 function chgForm(c) {
