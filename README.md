@@ -179,8 +179,8 @@ Historiken ligger i `app/fc4_se3.json` (elpriser från elprisetjustnu.se, väder
 `app/fc_se3.json` finns kvar för äldre versioner.
 
 **Gammalt väder (från 2.9.2):** är vädret äldre än 24 timmar räknar den sammanvägda bara med modell 3 och 4. Saknas båda används
-modell 1 och 2 med det gamla vädret och en tydlig varning. När nytt väder kommer är alla med igen. Rutorna i Elpris går att
-fälla ihop, och varje inloggad telefon minns vilka som är öppna.
+modell 1 och 2 med det gamla vädret och en tydlig varning. När nytt väder kommer är alla med igen. Rutorna i Elpris (och från 2.9.3
+svarta lådan i Historik) går att fälla ihop, och varje inloggad telefon minns vilka som är öppna.
 
 ### Övriga elområden
 
@@ -262,7 +262,7 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
 elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (SE3: ett gemensamt anrop för 12 orter; högst 16 per dygn, även nekade;
-nekas anropet används sparat väder och nya försök görs var 30:e minut). För SE3 hämtas också den
+nekas anropet används sparat väder och nya försök görs var 30:e minut, och var 120:e minut efter fyra nekade i rad). För SE3 hämtas också den
 öppna prognosen från 10:45, högst en gång i timmen tills dagens finns och högst 8 försök per dygn. Det blir cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.

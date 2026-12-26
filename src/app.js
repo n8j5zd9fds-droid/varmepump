@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.9.2';
+const APP_VERSION = '2.9.3';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -919,8 +919,8 @@ function nextChange_(H, pc, st, now) {
   return null;
 }
 
-/** Vilka rutor i Elpris som är öppna, per inloggad telefon. Sparas i sessionen, eftersom Safari raderar lagring i appens ram. */
-const FOLDS_ = ['chg', 'mer', 'mod', 'perf'];
+/** Vilka rutor i Elpris och Historik som är öppna, per inloggad telefon. Sparas i sessionen, eftersom Safari raderar lagring i appens ram. */
+const FOLDS_ = ['chg', 'mer', 'mod', 'perf', 'box'];
 function saveFolds_(p, user) {
   const s = getJson_(user.key, null); if (!s) return false;
   s.o = FOLDS_.filter(function (k) { return Array.isArray(p.open) && p.open.indexOf(k) >= 0; }).join(',');
@@ -1046,15 +1046,16 @@ function syncPriceHist_(area, now) {
  * Väder (dygnsmedel) för 28 dygn bakåt och 7 framåt. Vid fel används senast hämtade.
  * Snålt mot Open-Meteo (som räknar långa perioder som flera anrop och delar gräns per serveradress):
  * hämtas var 3:e timme, bara 2 dygn bakåt när historiken redan finns sparad, och efter ett nekat
- * anrop görs ett nytt försök var 30:e minut, högst 16 anrop per dygn.
+ * anrop görs ett nytt försök efter 30 minuter (120 minuter efter fyra nekade i rad), högst 16 anrop per dygn.
  */
 const WX_EVERY_MS_ = 3 * 60 * 60 * 1000;
-const WX_RETRY_MS_ = 30 * 60 * 1000;
+/** Väntetid efter n nekade anrop i rad: 30 minuter, från det fjärde 120 minuter. Då räcker 16 anrop hela dygnet. */
+function wxRetryMs_(n) { return (n >= 4 ? 120 : 30) * 60 * 1000; }
 const WX_DAY_MAX_ = 16;   // anrop per dygn, även nekade
 function weather_(area, now) {
   const old = getJson_('wx_' + area, null);
   if (old && now - old.at < WX_EVERY_MS_ - 5 * 60 * 1000) return old;
-  if (old && old.failAt && now - old.failAt < WX_RETRY_MS_) return old;
+  if (old && old.failAt && now - old.failAt < wxRetryMs_(old.f)) return old;
   const today = dayKey_(now), n = old && old.day === today ? old.n || 0 : 0;
   if (n >= WX_DAY_MAX_) return old;
   let have = 0;
@@ -1097,8 +1098,8 @@ function weather_(area, now) {
     return wx;
   } catch (e) {
     const err = cleanErr_(e);
-    if (old) { old.failAt = now; old.err = err; old.day = today; old.n = n + 1; setJson_('wx_' + area, old); return old; }
-    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err, day: today, n: 1 });
+    if (old) { old.failAt = now; old.err = err; old.day = today; old.n = n + 1; old.f = (old.f || 0) + 1; setJson_('wx_' + area, old); return old; }
+    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err, day: today, n: 1, f: 1 });
     return { at: 0, d: {}, err: err };
   }
 }
@@ -1288,7 +1289,7 @@ function weatherDue_(area, now) {
   const wx = getJson_('wx_' + area, null);
   if (!wx) return true;
   if (wx.day === dayKey_(now) && wx.n >= WX_DAY_MAX_) return false;
-  if (wx.failAt && wx.failAt > wx.at) return now - wx.failAt >= WX_RETRY_MS_;
+  if (wx.failAt && wx.failAt > wx.at) return now - wx.failAt >= wxRetryMs_(wx.f);
   return now - wx.at >= WX_EVERY_MS_ - 5 * 60 * 1000;
 }
 
@@ -1879,7 +1880,7 @@ function fetchWx3_() {
   return out;
 }
 
-/** Hämtar väder var 3:e timme. Efter ett nekat anrop: nytt försök var 30:e minut. Aldrig fler än 16 anrop per dygn. */
+/** Hämtar väder var 3:e timme. Efter ett nekat anrop: nytt försök efter 30 minuter, 120 minuter efter fyra nekade i rad. Aldrig fler än 16 anrop per dygn. */
 function fc3Weather_(st, now) {
   const w = st.wx = st.wx || { at: 0, d: {} }, today = dayKey_(now);
   if (w.day !== today) { w.day = today; w.n = 0; }
@@ -1895,7 +1896,7 @@ function fc3Weather_(st, now) {
     w.d = f.m2; w.at = now; w.fails = 0; w.err = ''; w.next = now + WX_EVERY_MS_;
   } catch (e) {
     w.fails = (w.fails || 0) + 1; w.err = cleanErr_(e).slice(0, 200);
-    w.next = now + WX_RETRY_MS_;
+    w.next = now + wxRetryMs_(w.fails);
   }
   if (w.n >= F3_WX_MAX_) w.next = Math.max(w.next, localMid_(dayAdd_(today, 1)));
 }
@@ -3465,7 +3466,7 @@ function boxView_(H) {
     if (w.err && w.src === 'smhi' && !old) out.notes.push('Vädret kommer från SMHI just nu, eftersom Open-Meteo inte svarar. Sol som saknas fylls i senare.');
     else if (w.err && old) out.notes.push('Väder saknas just nu. ' + w.err + (w.err2 ? '. ' + w.err2 : '') + '. Nytt försök görs automatiskt.');
   }
-  out.pause = H.mode === 'manual' && !!bxSeason_(today);
+  out.pause = H.mode === 'manual' && !!bxSeason_(today); out.rest = !bxSeason_(today); out.cool = H.pumpMode === 'cool';
   if (n && n.err && placed && !/saknas/.test(n.err)) out.notes.push('Senaste räkningen gick inte: ' + n.err + '. Nytt försök görs automatiskt.');
   const D = bxGet_('hb_' + H.id + '_d', { d: [] }), B = bxGet_('hb_' + H.id + '_b', null);
   out.days = D.d; out.saved = n ? { n: n.rows.length, size: n.size || 0 } : null; out.today = today;
@@ -3813,7 +3814,7 @@ button:disabled{opacity:.5}
 .tbl{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}.tbl th{font-weight:600;color:var(--mut);font-size:12px;text-align:right;padding:4px 2px}.tbl td{text-align:right;padding:5px 2px;border-top:1px solid var(--line)}.tbl th:first-child,.tbl td:first-child{text-align:left}
 h3.tag{font-size:13px;margin:16px 0 6px;display:inline-block;padding:3px 9px;border-radius:999px;background:var(--bg);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}h3.tag.skarp{background:#ea580c22;color:#ea580c}
 .cheaph li{padding:8px 0}.chp{text-align:right}@media(max-width:350px){.cheaph li span:first-child{flex:none;min-width:0;width:4.2em}.cheaph .chp{flex:none}}.chp b{display:inline-block;color:#fff;border-radius:8px;padding:4px 9px;font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}.chp small{display:block;color:var(--mut);font-size:12px;margin-top:2px}.cheaph li span:first-child{min-width:5.5em}
-.foldc{padding:0}.foldb{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;color:var(--fg);font-weight:400;padding:14px 16px;min-height:52px;border-radius:var(--r)}.foldt{flex:1;min-width:0}.foldt b{display:block;font-size:17px;line-height:1.3}.foldt span{display:block;color:var(--mut);font-size:14px;margin-top:3px}.folda{width:22px;height:22px;flex:none;color:var(--mut)}.on>.foldb .folda{transform:rotate(180deg)}.foldw{width:22px;height:22px;flex:none;color:var(--warn)}.foldc>.foldx{padding:0 16px 16px}.foldx>p:first-child{margin-top:0!important}.foldi{border-top:1px solid var(--line);margin:12px -16px -16px}.foldi .foldt b{font-size:16px;font-weight:600}.foldi>.foldx{padding:0 16px 16px}.foldg+.foldg{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
+.foldc{padding:0}.foldb{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;color:var(--fg);font-weight:400;padding:14px 16px;min-height:52px;border-radius:var(--r)}.foldt{flex:1;min-width:0}.foldt b{display:block;font-size:17px;line-height:1.3}.foldt>span{display:block;color:var(--mut);font-size:14px;margin-top:3px}.folda{width:22px;height:22px;flex:none;color:var(--mut)}.on>.foldb .folda{transform:rotate(180deg)}.foldw{width:22px;height:22px;flex:none;color:var(--warn)}.foldc>.foldx{padding:0 16px 16px}.foldx>p:first-child{margin-top:0!important}.foldi{border-top:1px solid var(--line);margin:12px -16px -16px}.foldi .foldt b{font-size:16px;font-weight:600}.foldi>.foldx{padding:0 16px 16px}.foldg+.foldg{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
 .bxh{margin:20px 0 6px;padding-top:14px;border-top:1px solid var(--line)}h3{font-size:16px}h3.bxh{margin-bottom:6px}.fsh.bxh h3{margin:0}.bxt td,.bxt th{padding-left:6px}.bxt td{vertical-align:top;line-height:1.35}.bxs{font-size:17px;font-weight:600;line-height:1.35;margin:0 0 6px}.bxg{touch-action:pan-y;-webkit-user-select:none;user-select:none}.bxl li{display:flex;justify-content:space-between;gap:12px;line-height:1.35}.bxl b{text-align:right;white-space:nowrap}.bxl small{color:var(--mut);font-size:13px}.bxd summary{padding:12px 0;font-weight:600;color:var(--acc)}.bxo{border:1px solid var(--line);border-radius:12px;padding:4px 12px 6px;margin:10px 0}
 .errrow{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.errrow div{display:flex;flex-direction:column}.errrow b{font-size:17px}
 .housebar{margin:0 0 14px}.housebar button{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -3877,7 +3878,8 @@ function foldTap(id) {
   if (id === 'chg') S.chgEdit = false;
   var l = Object.keys(OPEN); try { localStorage.setItem('vp_open', l.join(',')); } catch (e) {}
   clearTimeout(S.foldT); S.foldT = setTimeout(function () { call('saveFolds', { open: Object.keys(OPEN) }).catch(function () {}); }, 800);
-  viewPrices(); var b = $('fold_' + id); if (b) b.focus({ preventScroll: true });
+  if (id === 'box') { BOX.open = false; BOX.own = null; boxDraw(); } else viewPrices();
+  var b = $('fold_' + id); if (b) b.focus({ preventScroll: true });
 }
 /* title/sub: raden när den är stängd. head: rubriken när den är öppen. body: funktion, körs bara när rutan är öppen. inner: utan eget kort. */
 function fold(id, head, title, sub, body, inner, warn) {
@@ -4258,7 +4260,30 @@ function chartHtml(plan, len) {
 
 /* ---------- Svarta lådan ---------- */
 var BOX = { data: null, house: '', day: 0, own: null, open: false, err: '' };
-function boxCard() { return '<div id="bx">' + (BOX.data && BOX.house === S.house ? boxHtml() : '<div class="card"><h2>Svarta lådan</h2><p class="mut">' + (BOX.err ? esc(BOX.err) : 'Hämtar …') + '</p></div>') + '</div>'; }
+function boxCard() { return '<div id="bx">' + boxFold() + '</div>'; }
+function boxFold() {
+  var B = BOX.data && BOX.house === S.house ? BOX.data : null, t = 'Svarta lådan', w = BOX.err ? esc(BOX.err) : 'Hämtar …';
+  if (!B) return fold('box', t, t, w, function () { return '<p class="mut">' + w + '</p>'; });
+  return fold('box', t + ' <span class="pill ' + (B.pause ? 'pe' : B.sure ? 'pc' : 'pn') + '" style="margin-left:4px">' + (B.pause ? 'Pausad: manuellt läge' : B.sure ? 'Inlärd' : 'Osäkert') + '</span>', t, esc(boxLine(B)), boxHtml, false, !B.rest && ((B.notes || []).length > 0 || boxLims(B) !== ''));
+}
+/* Raden när lådan är stängd. */
+function boxLine(B) {
+  if (B.pause) return 'Pausad: manuellt läge';
+  if (B.rest) return 'Vilar över sommaren';
+  if (B.cool) return 'Räknar bara på värme';
+  if (!B.today) return 'Historiken flyttas';
+  var D = B.days || [], y = D.filter(function (d) { return d.d === dAdd(B.today, -1); }), l = B.set.lv, o = boxSum(y, l), k = Math.round(o.save / 100);
+  if (o.n) return 'Läge ' + l + ': ' + (k > 0 ? k + ' kr sparat igår' : k < 0 ? 'du var ' + -k + ' kr bättre igår' : 'lika igår') + (B.sure ? '' : ', osäkert');
+  if (!D.some(function (d) { return !d.c && d.lv.length; })) return (B.nd || 0) < 14 ? 'Lär sig, dag ' + ((B.nd || 0) + 1) + ' av 14' : 'Ingen jämförelse än';
+  return y.length && y[0].c ? 'Igår räknas inte: ' + y[0].c.charAt(0).toLowerCase() + y[0].c.slice(1) : 'Igår är inte räknat än';
+}
+/* Varningar när läget går utanför temperaturerna där någon brukar trycka på Jag fryser eller Jag svettas. */
+function boxLims(B) {
+  var l = B.set.lv, lo = B.base - l, hi = B.base + l, h = '';
+  if (B.cold && l && lo < B.cold[0]) h += '<div class="banner" style="margin:8px 0">Läge ' + l + ' får gå ner till ' + n1(lo) + '°. Du brukar trycka på Jag fryser vid ' + n1(B.cold[0]) + '° (' + B.cold[1] + (B.cold[1] === 1 ? ' gång' : ' gånger') + ').</div>';
+  if (B.hot && l && hi > B.hot[0]) h += '<div class="banner" style="margin:8px 0">Läge ' + l + ' får gå upp till ' + n1(hi) + '°. Du brukar trycka på Jag svettas vid ' + n1(B.hot[0]) + '° (' + B.hot[1] + (B.hot[1] === 1 ? ' gång' : ' gånger') + ').</div>';
+  return h;
+}
 function boxLoad() {
   var h = S.house; if (BOX.house !== h) { BOX.data = null; BOX.house = h; BOX.day = 0; BOX.own = null; BOX.open = false; BOX.err = ''; }
   call('box').then(function (d) { if (S.house !== h) return; BOX.data = d; BOX.err = ''; if (!BOX.open) BOX.own = null; boxDraw(); })
@@ -4266,7 +4291,7 @@ function boxLoad() {
 }
 function boxDraw() {
   var el = $('bx'); if (!el || S.tab !== 'history') return; var y = window.scrollY;
-  try { el.outerHTML = boxCard(); if (BOX.data) boxGraphs(); } catch (e) { $('bx').innerHTML = '<div class="card"><h2>Svarta lådan</h2><p class="mut">Kunde inte visas: ' + esc(e.message) + '</p></div>'; }
+  try { el.outerHTML = boxCard(); if (BOX.data && OPEN && OPEN.box) boxGraphs(); } catch (e) { $('bx').innerHTML = '<div class="card"><h2>Svarta lådan</h2><p class="mut">Kunde inte visas: ' + esc(e.message) + '</p></div>'; }
   window.scrollTo(0, y);
 }
 function n1(v, d) { return v === null || v === undefined ? '–' : v.toFixed(d === undefined ? 1 : d).replace('.', ',').replace('-', '−'); }
@@ -4287,8 +4312,7 @@ function boxWarm(o) {   // olika värme inne gör kronorna svåra att jämföra
 function boxSeasonOf(k) { var m = +k.slice(5, 7), y = +k.slice(0, 4); return m >= 9 ? y : y - 1; }
 function boxHtml() {
   var B = BOX.data, s = B.set, l = s.lv, D = B.days || [], T = B.today, yd = T ? dAdd(T, -1) : '', h;
-  h = '<div class="card"><div class="fsh"><h2>Svarta lådan</h2><span class="pill ' + (B.pause ? 'pe' : B.sure ? 'pc' : 'pn') + '">' + (B.pause ? 'Pausad: manuellt läge' : B.sure ? 'Inlärd' : 'Osäkert') + '</span></div>' +
-    '<p class="mut small" style="margin:0 0 8px">Tittar på och räknar. Den styr aldrig pumpen.</p>' + (B.pause ? '<p class="small" style="margin:0 0 8px">Startar igen av sig själv när du byter läge och börjar lära sig efter 12 timmar.</p>' : '') + (B.notes || []).map(function (n) { return '<div class="banner" style="margin:0 0 10px">' + esc(n) + '</div>'; }).join('');
+  h = '<p class="mut small" style="margin:0 0 8px">Tittar på och räknar. Den styr aldrig pumpen.</p>' + (B.pause ? '<p class="small" style="margin:0 0 8px">Startar igen av sig själv när du byter läge och börjar lära sig efter 12 timmar.</p>' : '') + (B.notes || []).map(function (n) { return '<div class="banner" style="margin:0 0 10px">' + esc(n) + '</div>'; }).join('');
   // 1. Besparing
   h += '<h3 class="bxh">Så mycket kunde du ha sparat</h3><div class="mut small" style="margin-bottom:4px">Läge: så många grader den får svänga upp och ner</div>' +
     '<div class="seg" style="grid-template-columns:repeat(6,1fr)">' + [0, 1, 2, 3, 4, 5].map(function (i) { return '<button class="' + (i === l ? 'on' : '') + '" onclick="boxLv(' + i + ')">' + i + '</button>'; }).join('') + '</div>';
@@ -4301,9 +4325,7 @@ function boxHtml() {
     }).join('') + '</table>' + boxWarm(boxSum(P[3][1], l)) + '<p class="mut small">' + (B.sure ? '' : s.tank ? '<b>Osäkert:</b> med ackumulatortank blev felet för stort i test, så kronorna är bara en fingervisning. ' : '<b>Osäkert</b> tills den lärt av 14 dygn och gissar innetemperaturen 12 timmar fram på 0,5 grader när. ') +
       '± är felet i test på simulerade hus, eftersom lådan inte ser din verkliga förbrukning. Har huset mer eller mindre värme kvar än hos dig räknas det med.</p>';
   }
-  var lo = B.base - l, hi = B.base + l;
-  if (B.cold && l && lo < B.cold[0]) h += '<div class="banner" style="margin:8px 0">Läge ' + l + ' får gå ner till ' + n1(lo) + '°. Du brukar trycka på Jag fryser vid ' + n1(B.cold[0]) + '° (' + B.cold[1] + (B.cold[1] === 1 ? ' gång' : ' gånger') + ').</div>';
-  if (B.hot && l && hi > B.hot[0]) h += '<div class="banner" style="margin:8px 0">Läge ' + l + ' får gå upp till ' + n1(hi) + '°. Du brukar trycka på Jag svettas vid ' + n1(B.hot[0]) + '° (' + B.hot[1] + (B.hot[1] === 1 ? ' gång' : ' gånger') + ').</div>';
+  h += boxLims(B);
   // 2. Igår
   var V = boxDays(); if (BOX.day >= V.length) BOX.day = 0;
   if (V.length) {
@@ -4334,7 +4356,7 @@ function boxHtml() {
   if (B.saved) h += '<p class="mut small">Historik sparas varje timme 1 september–31 maj' + (B.since ? ', hittills från ' + esc(dFmt(B.since, { day: 'numeric', month: 'long', year: 'numeric' })) : '') + '.' + (B.saved.size ? ' Tar ' + Math.max(1, Math.round(B.saved.size / 1000)) + ' kB av 500.' : '') + '</p>';
   if (B.src) h += '<p class="mut small">Väder från ' + (B.src === 'SMHI' ? '<a href="https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning" target="_blank">SMHI</a>, bearbetat' : '<a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>') + ' (CC BY 4.0).</p>';
   h += '<button class="sec full" onclick="boxOpen()">' + (BOX.open ? 'Stäng inställningar' : 'Lådans inställningar') + '</button>' + (BOX.open ? boxForm() : '');
-  return h + '</div>';
+  return h;
 }
 function boxTank(B) {
   var x = B.xp, h = '<p class="bxs">Extra värme nu: ' + (B.xnow === undefined || !x || x.n < 14 ? 'vet inte än' : B.xnow < 0.3 ? 'ingen eller lite' : 'ungefär ' + n1(B.xnow) + ' kW') + '</p>', t = 'Lådan behöver 14 dygn för att se vilka tider den brukar komma.';
@@ -4405,15 +4427,15 @@ function boxGraphs() {
 /* ---------- Historik ---------- */
 var HIST = { data: null, hours: 24 };
 function viewHistory() {
-  var h = houseBar() + '<h1>Historik' + (S.st.houses.length > 1 ? ' – ' + esc(houseName()) : '') + '</h1>' + boxCard() + '<div class="card"><div class="seg histseg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
+  var h = houseBar() + '<h1>Historik' + (S.st.houses.length > 1 ? ' – ' + esc(houseName()) : '') + '</h1><div class="card"><div class="seg histseg" style="grid-template-columns:1fr 1fr;margin-bottom:12px">' +
     '<button class="' + (HIST.hours === 24 ? 'on' : '') + '" onclick="HIST.hours=24;drawHist()">Senaste dygnet</button>' +
     '<button class="' + (HIST.hours === 72 ? 'on' : '') + '" onclick="HIST.hours=72;drawHist()">3 dygn</button></div>' +
     '<div id="hc" style="height:240px"><div class="center" style="padding:90px 0"><span class="spin"></span></div></div>' +
     '<div class="legend"><span><i style="background:var(--acc)"></i>Inne</span><span><i style="background:#ea580c"></i>Inställt</span><span><i style="background:var(--norm);opacity:.5"></i>Elpris</span></div></div>' +
     '<div id="hstats"></div>' +
-    '<p class="mut small">En mätpunkt sparas var 15:e minut. Den här grafen visar 3 dygn.</p>';
+    '<p class="mut small">En mätpunkt sparas var 15:e minut. Den här grafen visar 3 dygn.</p>' + boxCard();
   render(h, true);
-  if (BOX.data && BOX.house === S.house) boxGraphs(); boxLoad();
+  if (BOX.data && BOX.house === S.house && OPEN && OPEN.box) boxGraphs(); boxLoad();
   call('history').then(function (d) { HIST.data = d; drawHist(); }).catch(function (e) { $('hc').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
 }
 function drawHist() {
