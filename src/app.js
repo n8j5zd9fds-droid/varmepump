@@ -10,7 +10,7 @@
  * ofarliga trigger-funktionerna tick(), dailyCleanup() och setup().
  */
 
-const APP_VERSION = '2.9.3';
+const APP_VERSION = '2.9.4';
 const TZ = 'Europe/Stockholm';
 const SENSIBO_URL = 'https://home.sensibo.com/api/v2';
 const PRICE_URL = 'https://www.elprisetjustnu.se/api/v1/prices/';
@@ -1045,19 +1045,26 @@ function syncPriceHist_(area, now) {
 /**
  * Väder (dygnsmedel) för 28 dygn bakåt och 7 framåt. Vid fel används senast hämtade.
  * Snålt mot Open-Meteo (som räknar långa perioder som flera anrop och delar gräns per serveradress):
- * hämtas var 3:e timme, bara 2 dygn bakåt när historiken redan finns sparad, och efter ett nekat
- * anrop görs ett nytt försök efter 30 minuter (120 minuter efter fyra nekade i rad), högst 16 anrop per dygn.
+ * bara 2 dygn bakåt när historiken redan finns sparad, och tiderna följer wxNext_.
  */
 const WX_EVERY_MS_ = 3 * 60 * 60 * 1000;
-/** Väntetid efter n nekade anrop i rad: 30 minuter, från det fjärde 120 minuter. Då räcker 16 anrop hela dygnet. */
-function wxRetryMs_(n) { return (n >= 4 ? 120 : 30) * 60 * 1000; }
-const WX_DAY_MAX_ = 16;   // anrop per dygn, även nekade
+const WX_DAY_MAX_ = 16, WX_NIGHT_MIN_ = 8;   // anrop per dygn, även nekade, och så många av dem som sparas till natten
+const WX_WARN_ = 30 * 60 * 60 * 1000;        // äldre väder än så: varning. Yngre: bara en liten rad
+/** Natten då Open-Meteo brukar svara: [kl. 01:20, kl. 05:00] samma dygn som now. */
+function wxNight_(now) { const k = dayKey_(now); return [localMid_(k) + 80 * 60000, hourMs_(k, 5)]; }
+/** Tid för nästa försök. n = dygnets anrop hittills. Alltid ett försök kl. 01:20, vid nej var 30:e minut till kl. 05, annars var 3:e timme. */
+function wxNext_(now, ok, n) {
+  const N = wxNight_(now), next0 = now < N[0] ? N[0] : localMid_(dayAdd_(dayKey_(now), 1)) + 80 * 60000;
+  let t = now + WX_EVERY_MS_ - 150000;   // triggern går var 5:e minut
+  if (!ok && now >= N[0] && now < N[1]) { const g = N[0] + (Math.floor((now - N[0]) / 1800000) + 1) * 1800000; if (g < N[1]) t = g; }
+  if (n >= (now < N[0] ? WX_DAY_MAX_ - WX_NIGHT_MIN_ : WX_DAY_MAX_)) t = next0;
+  return Math.min(t, next0);
+}
+function wxDue_(wx, now) { return !wx || now >= (wx.next || Math.max((wx.at || 0) + WX_EVERY_MS_ - 150000, (wx.failAt || 0) + 1800000)); }
 function weather_(area, now) {
   const old = getJson_('wx_' + area, null);
-  if (old && now - old.at < WX_EVERY_MS_ - 5 * 60 * 1000) return old;
-  if (old && old.failAt && now - old.failAt < wxRetryMs_(old.f)) return old;
+  if (!wxDue_(old, now)) return old;
   const today = dayKey_(now), n = old && old.day === today ? old.n || 0 : 0;
-  if (n >= WX_DAY_MAX_) return old;
   let have = 0;
   if (old && old.d) for (let i = 1; i <= FC_HIST_DAYS_; i++) if (old.d[dayAdd_(today, -i)]) have++;
   const past = old && have >= FC_HIST_DAYS_ - 2 ? 2 : FC_HIST_DAYS_;
@@ -1093,13 +1100,13 @@ function weather_(area, now) {
     const all = {};
     if (old && old.d) Object.keys(old.d).forEach(function (k) { if (k >= keep && k < today) all[k] = old.d[k]; });
     Object.keys(d).forEach(function (k) { if (k >= keep) all[k] = d[k]; });
-    const wx = { at: now, d: all, day: today, n: n + 1 };
+    const wx = { at: now, d: all, day: today, n: n + 1, next: wxNext_(now, true, n + 1) };
     setJson_('wx_' + area, wx);
     return wx;
   } catch (e) {
     const err = cleanErr_(e);
-    if (old) { old.failAt = now; old.err = err; old.day = today; old.n = n + 1; old.f = (old.f || 0) + 1; setJson_('wx_' + area, old); return old; }
-    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err, day: today, n: 1, f: 1 });
+    if (old) { old.failAt = now; old.err = err; old.day = today; old.n = n + 1; old.f = (old.f || 0) + 1; old.next = wxNext_(now, false, n + 1); setJson_('wx_' + area, old); return old; }
+    setJson_('wx_' + area, { at: 0, d: {}, failAt: now, err: err, day: today, n: 1, f: 1, next: wxNext_(now, false, 1) });
     return { at: 0, d: {}, err: err };
   }
 }
@@ -1273,7 +1280,7 @@ function updateForecast_(area, now) {
   let miss = 0; for (let i = 1; i <= FC_HIST_DAYS_; i++) if (!ph.d[dayAdd_(today, -i)]) miss++;
   const old = getJson_('fc_' + area, null);
   const tries = miss && old && old.from === today ? (old.tries || 0) + 1 : 0;
-  const wxOld = wx.err && (!wx.at || now - wx.at > 6 * 60 * 60 * 1000);   // ett enstaka nekat anrop syns inte
+  const wxOld = wx.err && (!wx.at || now - wx.at > WX_WARN_);   // nekade anrop på dagen syns inte
   const wxNote = !wxOld ? '' : wx.at ? wx.err + ' – väder från ' + fmtWhen_(wx.at) + ' används.' : wx.err;
   setJson_('fc_' + area, { at: now, from: today, p: p, sd: sd, wxAt: wx.at, err: wxNote, miss: miss, tries: tries, key: fcKey_(area, now) });
 }
@@ -1285,13 +1292,7 @@ function fcKey_(area, now) {
   const wx = getJson_('wx_' + area, null);
   return dayKey_(now) + '|' + last + '|' + (wx ? wx.at : 0) + '|' + APP_VERSION;
 }
-function weatherDue_(area, now) {
-  const wx = getJson_('wx_' + area, null);
-  if (!wx) return true;
-  if (wx.day === dayKey_(now) && wx.n >= WX_DAY_MAX_) return false;
-  if (wx.failAt && wx.failAt > wx.at) return now - wx.failAt >= wxRetryMs_(wx.f);
-  return now - wx.at >= WX_EVERY_MS_ - 5 * 60 * 1000;
-}
+function weatherDue_(area, now) { return wxDue_(getJson_('wx_' + area, null), now); }
 
 /** Från triggern: SE3 har egna modeller (fc3Run_). Övriga: ett elområde per körning, högst en gång i timmen var. Fel stoppar aldrig automatiken. */
 function forecastTick_() {
@@ -1731,8 +1732,7 @@ const F3_LOCK_DAYS_ = 100;        // så långt bakåt går det att bläddra
 const F3_SER_ = ['s', 'm1', 'm2', 'm3'];   // sammanvägd (bestämmer alla råd), modell 1, 2 och 3. Modell 4 sparas för sig (f3c_SE3) så att 2.8.1 kan läsa resten.
 const F3_ALL_ = F3_SER_.concat(['m4']);
 const F3_LEADS_ = [1, 3, 5];
-const F3_WX_MAX_ = 16;            // väderanrop per dygn, även nekade
-const F3_WX_OLD_ = 24 * HOUR_;    // äldre väder än så: den sammanvägda räknar bara med modell 3 och 4
+const F3_WX_OLD_ = 36 * HOUR_;    // äldre väder än så: den sammanvägda räknar bara med modell 3 och 4
 const F3_OPEN_FROM_ = '10:45';
 const F3_OPEN_MAX_ = 8;           // försök per dygn
 const F3_OPEN_AGE_ = 48 * HOUR_;
@@ -1880,12 +1880,11 @@ function fetchWx3_() {
   return out;
 }
 
-/** Hämtar väder var 3:e timme. Efter ett nekat anrop: nytt försök efter 30 minuter, 120 minuter efter fyra nekade i rad. Aldrig fler än 16 anrop per dygn. */
+/** Hämtar väder på tiderna i wxNext_, aldrig fler än 16 anrop per dygn. */
 function fc3Weather_(st, now) {
   const w = st.wx = st.wx || { at: 0, d: {} }, today = dayKey_(now);
   if (w.day !== today) { w.day = today; w.n = 0; }
   if (w.next && now < w.next) return;
-  if (w.n >= F3_WX_MAX_) { w.next = localMid_(dayAdd_(today, 1)); return; }
   w.n++;
   try {
     const f = fetchWx3_(), wx2 = getJson_('wx2_SE3', { at: 0, d: {} }), keep = dayAdd_(today, -FC2_OPT_.histDays - 2), y = dayAdd_(today, -1);
@@ -1893,12 +1892,11 @@ function fc3Weather_(st, now) {
     Object.keys(f.m1).forEach(function (k) { if (k >= y || !wx2.d[k]) wx2.d[k] = f.m1[k]; });
     Object.keys(wx2.d).forEach(function (k) { if (k < keep) delete wx2.d[k]; });
     wx2.at = now; setJson_('wx2_SE3', wx2);
-    w.d = f.m2; w.at = now; w.fails = 0; w.err = ''; w.next = now + WX_EVERY_MS_;
+    w.d = f.m2; w.at = now; w.fails = 0; w.err = ''; w.next = wxNext_(now, true, w.n);
   } catch (e) {
     w.fails = (w.fails || 0) + 1; w.err = cleanErr_(e).slice(0, 200);
-    w.next = now + wxRetryMs_(w.fails);
+    w.next = wxNext_(now, false, w.n);
   }
-  if (w.n >= F3_WX_MAX_) w.next = Math.max(w.next, localMid_(dayAdd_(today, 1)));
 }
 
 /* ---------- Modell 3: öppna prognosen ---------- */
@@ -2094,13 +2092,13 @@ function fc3Compute_(st, now, today) {
   const op = st.open && now - st.open.at <= F3_OPEN_AGE_ ? st.open : null;
   const m3 = run('m3', function () { return m3Predict_(op, P, K, 6); }, !st.open ? 'öppna prognosen är inte hämtad än' : !op ? 'öppna prognosen är äldre än 48 timmar' : 'dygnet finns inte i öppna prognosen');
   const m4 = run('m4', function () { return m3Predict_(op && op.c ? { kt: op.kt, d: op.c } : null, P, K, 6); }, !st.open || op && op.c === undefined ? 'Chronos är inte hämtad än' : !op ? 'Chronos är äldre än 48 timmar' : 'Chronos saknas i dagens fil');
-  // Gammalt väder (över 24 timmar): bara modell 3 och 4 räknas. Dygn som ingen av dem har får modell 1 och 2, hellre än inget.
+  // Gammalt väder (över 36 timmar): bara modell 3 och 4 räknas. Dygn som ingen av dem har får modell 1 och 2, hellre än inget.
   const oldWx = now - (st.wx.at || 0) > F3_WX_OLD_, open34 = mixPredict_([m3, m4], K, 6), t0 = dayAdd_(K, 1);
   const p = { s: mixPredict_([m1, m2, m3, m4], K, 6), m1: m1, m2: m2, m3: m3, m4: m4 }; let old = null;
   if (oldWx) {
     old = { at: st.wx.at || 0, only: open34[t0] ? 1 : 0, d: [] };
     Object.keys(p.s).forEach(function (k) { if (open34[k]) p.s[k] = open34[k]; else old.d.push(k); });
-    if (old.only) ['m1', 'm2'].forEach(function (m) { if (!why[m]) why[m] = 'vädret är äldre än 24 timmar'; });
+    if (old.only) ['m1', 'm2'].forEach(function (m) { if (!why[m]) why[m] = 'vädret är äldre än 36 timmar'; });
   }
   if (!p.s[dayAdd_(K, 1)]) { st.err = have < 14 ? 'Prishistoriken hämtas fortfarande' : 'Väderhistorik saknas'; st.errAt = now; }
   else { st.err = ''; }
@@ -2241,13 +2239,14 @@ function fc3View_(H, pc, now) {
   out.sum = { b: scale(v.sum.b), s: scale(v.sum.s) };
   out.bias = { b: v.bias.b ? [r1_(v.bias.b[0] * k), v.bias.b[1]] : null, s: v.bias.s ? [r1_(v.bias.s[0] * k), v.bias.s[1]] : null };
   const next = ' Nytt försök ' + (w.next > now ? 'kl. ' + fmtWhen_(w.next) : 'inom 5 minuter') + '.';
-  if (old) {
+  if (w.at && now - w.at <= WX_WARN_) out.wxAt = fmtWhen_(w.at);   // färskt nog: ingen varning
+  else if (old) {
     const from = w.at ? 'Vädret är från ' + fmtWhen_(w.at) + (w.err ? ' (' + w.err + ')' : '') + '. ' : 'Väderprognos saknas' + (w.err ? ' (' + w.err + ')' : '') + '. ';
     out.old = old.only ? 1 : 2;
     out.wxNote = old.only ? from + 'Sammanvägd räknar bara med ' + (v.why.m3 ? 'modell 4' : v.why.m4 ? 'modell 3' : 'modell 3 och 4') + ' tills nytt väder kommer' + (old.d.length ? ', men de sista dygnen kommer från modell 1 och 2 med gammalt väder' : '') + '.' + next
       : 'Varning: gissningen är osäker. ' + from + 'Modell 3 och 4 saknas också, så modell 1 och 2 används ' + (w.at ? 'med det gamla vädret.' : 'utan väder.') + next;
   } else if (noWx || v.why.m2 === 'väderprognos saknas') out.wxNote = 'Väderprognos saknas' + (w.at ? ' för en del av dygnen' : ' – gissningen är bara ett snitt av tidigare dygn') + (w.err ? ' (' + w.err + ')' : '') + '.' + next;
-  else if (w.err && now - w.at > 6 * HOUR_) out.wxNote = w.err + ' – väder från ' + fmtWhen_(w.at) + ' används.' + next;   // ett enstaka nekat anrop syns inte
+  else out.wxNote = (w.err ? w.err + ' – väder' : 'Väder') + ' från ' + fmtWhen_(w.at) + ' används.' + next;
   if (st.ot && st.ot.err && (v.why.m3 || v.why.m4)) out.openErr = st.ot.err;
   return out;
 }
@@ -2954,7 +2953,7 @@ function bxPlan_(p, o) {
  *   hb_wx*             väder för husens platser
  * I Script Properties: bs_<hus> lådans inställningar, bl_<hus> plats från Sensibo, hb_mode, hb_ping. */
 const BX_CAP_USER_ = 440000, BX_CAP_SCRIPT_ = 90000;   // tecken; blir det fullt görs de äldsta månaderna om till dygnsvärden
-const BX_WX_MAX_ = 8, BX_WX_EVERY_ = 4 * HOUR_;
+const BX_WX_EVERY_ = 3 * HOUR_, BX_OM_AGE_ = 30 * HOUR_;
 const BX_KEEP_ = 45;             // så många dygn bakåt går det att bläddra i "Igår: du och den"
 const BX_LEARN_DAYS_ = 60;
 const BX_GEO_URL_ = 'https://geocoding-api.open-meteo.com/v1/search';
@@ -3144,48 +3143,57 @@ function bxGeo_(ort) {
   if (!l) throw new Error('Hittade ingen ort som heter ' + ort);
   return { loc: l, name: String(x.name || ort).slice(0, 40) + (x.admin1 ? ', ' + String(x.admin1).slice(0, 40) : '') };
 }
-/** Ett anrop för alla hus, var 4:e timme och aldrig fler än 8 per dygn (även nekade räknas). */
+/** Vädret för lådan. Utetemperaturen kommer i första hand från SMHI, var 3:e timme per hus: gångna timmar behåller värdet från den senaste hämtningen.
+ * Solen hämtas från Open-Meteo en gång per natt, ett anrop för alla hus. Dess temperatur används bara för timmar som SMHI saknar, eller när SMHI inte svarar.
+ * w.T/w.S (från timme w.h0) är det som används. w.x: A = SMHI, O = Open-Meteo, båda från timme x.h0. H = nästa hämtning per hus. */
 function bxWeather_(places, now) {
-  const w = bxGet_('hb_wx', { T: {}, S: {}, P: {} }), today = dayKey_(now), ids = Object.keys(places);
-  if (w.day !== today) { w.day = today; w.n = 0; }
-  const newP = ids.some(function (id) { return String(w.P[id]) !== String(places[id]); });
-  if (!ids.length || w.n >= BX_WX_MAX_ || (w.next && now < w.next && !(newP && !w.err))) return w;
-  w.n++;
-  try {
-    const r = UrlFetchApp.fetch(WEATHER_URL_ + '?latitude=' + ids.map(function (i) { return places[i][0]; }).join(',') + '&longitude=' + ids.map(function (i) { return places[i][1]; }).join(',') +
-      '&hourly=temperature_2m,shortwave_radiation&past_days=' + bxBack_(ids, today) + '&forecast_days=4&timeformat=unixtime&timezone=GMT', { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
-    if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo nekade anropet (för många anrop just nu)' : 'Open-Meteo svarade ' + r.getResponseCode());
-    let j = JSON.parse(r.getContentText()); if (!Array.isArray(j)) j = [j]; if (j.length !== ids.length) throw new Error('Open-Meteo gav ett oväntat svar');
-    const T = {}, S = {}; let h0 = 0;
-    j.forEach(function (x, i) {
-      const q = x && x.hourly; if (!q || !Array.isArray(q.time) || !Array.isArray(q.temperature_2m) || !Array.isArray(q.shortwave_radiation)) throw new Error('Open-Meteo gav ett oväntat svar');
-      h0 = Math.round(q.time[0] / 3600); const c = function (v, k, lo, hi) { return v === null || v === undefined || !isFinite(v) || v < lo || v > hi ? null : Math.round(v * k); };
-      T[ids[i]] = q.temperature_2m.map(function (v) { return c(v, 10, -60, 50); });
-      // Solvärdet gäller timmen före tidsstämpeln: flyttas så att det hör till rätt timme.
-      S[ids[i]] = q.time.map(function (t, k) { return c(q.shortwave_radiation[k + 1 < q.time.length ? k + 1 : k], 0.1, 0, 1500); });
-    });
-    w.T = T; w.S = S; w.P = {}; ids.forEach(function (i) { w.P[i] = places[i]; }); w.h0 = h0; w.at = now; w.src = 'om'; w.err = ''; w.err2 = ''; w.fails = 0; w.next = now + BX_WX_EVERY_;
-  } catch (e) { w.fails = (w.fails || 0) + 1; w.err = cleanErr_(e).slice(0, 160); w.next = now + ([15, 45, 120][w.fails - 1] || 240) * 60000; bxReserve_(w, places, now); }
+  const w = bxGet_('hb_wx', { T: {}, S: {}, P: {} }), today = dayKey_(now), ids = Object.keys(places), x = w.x || { h0: 0, A: {}, O: {}, H: {}, at: 0, next: 0 };
+  const same = function (id) { return String(w.P[id]) === String(places[id]); }, N = wxNight_(now);
+  const sm = ids.filter(function (id) { return !same(id) || !x.H[id] || now >= x.H[id].next; }), sun = now >= N[0] && now < N[1] && x.day !== today && now >= (x.next || 0);
+  if (!ids.length || (!sm.length && !sun)) return w;
+  const back = bxBack_(ids, today), h0 = Math.floor(now / HOUR_), a0 = h0 - 24 * Math.max(5, back + 1), n = h0 - a0 + 96; let om = null, got = false;
+  if (sun) {
+    try { om = bxOpenMeteo_(ids, places, back); x.day = today; x.at = now; x.err = ''; got = true; w.src = 'om'; } catch (e) { x.err = cleanErr_(e).slice(0, 160); }
+    x.next = wxNext_(now, false, 0);
+  }
+  const T = {}, S = {}, A = {}, O = {}, H = {}, P = {}, val = function (M, id, i) { const v = M && M[id] ? M[id][i] : null; return v === undefined ? null : v; };
+  ids.forEach(function (id) {
+    const ok = same(id), t = [], s = [], a = [], o = []; let q = ok && x.H[id] || { next: 0, err: '' }, f = null;
+    if (sm.indexOf(id) >= 0) {
+      try { f = bxSmhi_(places[id]); q = { next: now + BX_WX_EVERY_ - 150000, err: '' }; got = true; w.src = 'smhi'; } catch (e) { q = { next: now + HOUR_ - 150000, err: cleanErr_(e).slice(0, 120) }; }
+    }
+    for (let i = 0; i < n; i++) {
+      const h = a0 + i; let va = ok ? val(x.A, id, h - x.h0) : null, vo = ok ? val(x.O, id, h - x.h0) : null, vs = ok ? val(w.S, id, h - w.h0) : null;
+      if (om) { const j = h - om.h0, nt = val(om.T, id, j), ns = val(om.S, id, j); if (nt !== null) vo = nt; if (ns !== null) vs = ns; }
+      if (h >= h0) { if (f && f.has(h)) va = f.get(h); else if (q.err && vo !== null && now - x.at < BX_OM_AGE_) va = null; }
+      a.push(va); o.push(vo); s.push(vs); t.push(va !== null ? va : vo !== null ? vo : ok ? val(w.T, id, h - w.h0) : null);
+    }
+    T[id] = t; S[id] = s; A[id] = a; O[id] = o; H[id] = q; P[id] = places[id];
+  });
+  x.A = A; x.O = O; x.H = H; x.h0 = a0; w.x = x; w.T = T; w.S = S; w.P = P; w.h0 = a0; if (got) w.at = now;
+  const e = ids.filter(function (id) { return !bxWx_(w, id, h0); }).map(function (id) { return H[id].err; })[0]; w.err = e || ''; w.err2 = e ? x.err || '' : '';
   bxPut_('hb_wx', w); return w;
+}
+/** Sol och temperatur för alla hus i ett anrop. Kastar om något inte stämmer. */
+function bxOpenMeteo_(ids, places, back) {
+  const r = UrlFetchApp.fetch(WEATHER_URL_ + '?latitude=' + ids.map(function (i) { return places[i][0]; }).join(',') + '&longitude=' + ids.map(function (i) { return places[i][1]; }).join(',') +
+    '&hourly=temperature_2m,shortwave_radiation&past_days=' + back + '&forecast_days=4&timeformat=unixtime&timezone=GMT', { muteHttpExceptions: true, headers: { Accept: 'application/json' } });
+  if (r.getResponseCode() !== 200) throw new Error(r.getResponseCode() === 429 ? 'Open-Meteo nekade anropet (för många anrop just nu)' : 'Open-Meteo svarade ' + r.getResponseCode());
+  let j = JSON.parse(r.getContentText()); if (!Array.isArray(j)) j = [j]; if (j.length !== ids.length) throw new Error('Open-Meteo gav ett oväntat svar');
+  const T = {}, S = {}; let h0 = 0;
+  j.forEach(function (x, i) {
+    const q = x && x.hourly; if (!q || !Array.isArray(q.time) || !Array.isArray(q.temperature_2m) || !Array.isArray(q.shortwave_radiation)) throw new Error('Open-Meteo gav ett oväntat svar');
+    h0 = Math.round(q.time[0] / 3600); const c = function (v, k, lo, hi) { return v === null || v === undefined || !isFinite(v) || v < lo || v > hi ? null : Math.round(v * k); };
+    T[ids[i]] = q.temperature_2m.map(function (v) { return c(v, 10, -60, 50); });
+    // Solvärdet gäller timmen före tidsstämpeln: flyttas så att det hör till rätt timme.
+    S[ids[i]] = q.time.map(function (t, k) { return c(q.shortwave_radiation[k + 1 < q.time.length ? k + 1 : k], 0.1, 0, 1500); });
+  });
+  return { T: T, S: S, h0: h0 };
 }
 /** Hur många dygn bakåt som ska hämtas: fler om det finns luckor att fylla i. */
 function bxBack_(ids, today) { let d = 4; ids.forEach(function (id) { const n = bxNow_(id); if (n && n.fill) d = Math.max(d, dayDiff_(n.fill, today) + 1); }); return Math.min(30, d); }
-/** Reserv när Open-Meteo nekar: SMHI:s öppna prognos (ingen nyckel, CC BY 4.0). Bara utetemperatur, och bara framåt. Ett anrop per hus, högst 8 omgångar per dygn.
- * Det som redan finns av gångna timmar och sol behålls. Resten lämnas tomt och fylls i när Open-Meteo svarar igen. */
+/** SMHI:s öppna prognos (ingen nyckel, CC BY 4.0). Bara utetemperatur, och bara framåt. */
 const BX_SMHI_ = 'https://opendata-download-metfcst.smhi.se/api/category/snow1g/version/1/geotype/point/lon/';
-function bxReserve_(w, places, now) {
-  const today = dayKey_(now), ids = Object.keys(places); if (w.day2 !== today) { w.day2 = today; w.n2 = 0; }
-  if ((w.n2 || 0) >= BX_WX_MAX_) return; w.n2++;
-  const h0 = Math.floor(now / HOUR_), a0 = h0 - 120, N = 120 + 96, T = {}, S = {}, P = {}; let got = 0, err = '';
-  ids.forEach(function (id) {
-    const same = String(w.P[id]) === String(places[id]), old = function (A, h) { const v = same && A && A[id] ? A[id][h - w.h0] : null; return v === undefined ? null : v; };
-    const t = [], so = []; for (let i = 0; i < N; i++) { t.push(old(w.T, a0 + i)); so.push(old(w.S, a0 + i)); }
-    try { bxSmhi_(places[id]).forEach(function (v, h) { const i = h - a0; if (i >= 120 && i < N) t[i] = v; }); got++; P[id] = places[id]; } catch (e) { err = cleanErr_(e).slice(0, 120); if (same) P[id] = places[id]; }
-    T[id] = t; S[id] = so;
-  });
-  w.err2 = err; if (!got) return;
-  w.T = T; w.S = S; w.P = P; w.h0 = a0; w.at = now; w.src = 'smhi';
-}
 /** Svaret från SMHI som Map: timme → grader·10. Glesare steg längre fram fylls med räta linjer. */
 function bxSmhi_(loc) {
   const r = UrlFetchApp.fetch(BX_SMHI_ + loc[1] + '/lat/' + loc[0] + '/data.json?parameters=air_temperature', { muteHttpExceptions: true, headers: { Accept: 'application/json' } }), c = r.getResponseCode();
@@ -3208,8 +3216,10 @@ function bxPause_(list) {
   let next = ''; for (let i = list.length - 1; i >= 0; i--) { if (list[i].k === '?') { if (bxMan_(next)) list[i].k = 'm'; } else if (list[i].k !== '-') next = list[i].k; }
   let left = 0; list.forEach(function (r) { if (bxMan_(r.k)) left = 12; else if (left > 0) { left--; r.wait = 1; } }); return list;
 }
+/** Kan solen värma den timmen? Saknas soldata då används timmen inte till inlärning. */
+function bxLight_(r) { const m = new Date(r.h * HOUR_).getUTCMonth(), l = m >= 3 && m <= 8; return r.hh > (l ? 3 : 6) && r.hh < (l ? 22 : 20); }
 function bxRow_(r, pump) {   // timme → modellens rad
-  const off = r.set === null || !r.on, bad = r.t === null ? 'gone' : r.to === null ? 'wx' : r.k === 'b' || r.k === 'a' ? 'away' : bxMan_(r.k) ? 'man' : off ? 'off' : r.wait ? 'wait' : r.so === null && r.hh > 6 && r.hh < 20 ? 'sun' : '';
+  const off = r.set === null || !r.on, bad = r.t === null ? 'gone' : r.to === null ? 'wx' : r.k === 'b' || r.k === 'a' ? 'away' : bxMan_(r.k) ? 'man' : off ? 'off' : r.wait ? 'wait' : r.so === null && bxLight_(r) ? 'sun' : '';
   const to = r.to === null ? 5 : r.to;
   return { t: r.to === null ? null : r.t, to: to, so: r.so || 0, set: off ? 5 : r.set, on: off ? 0 : r.on, qm: bxCurve_(pump, to)[2][0], ev: r.hh >= 16 && r.hh < 22 ? 1 : 0, fix: bad, h: r.h };
 }
@@ -3260,7 +3270,7 @@ function bxTrain_(H, s, B, day) {
   const from = [dayAdd_(day, -BX_LEARN_DAYS_ + 1), s.reset ? dayKey_(s.reset) : ''].sort()[1];
   const H0 = bxHours_(H.id, from, day), h1 = s.reset ? Math.ceil(s.reset / HOUR_) : 0; let a = 0; while (a < H0.length && (H0[a].t === null || H0[a].h < h1)) a++;
   const raw = bxPause_(H0).slice(a), R = bxTank_(s, bxRows_(raw, s.pump));
-  const good = {}; raw.forEach(function (r, i) { if (!R[i].fix) good[r.d] = (good[r.d] || 0) + 1; });
+  const good = {}; raw.forEach(function (r, i) { if (!R[i].fix || R[i].fix === 'sun') good[r.d] = (good[r.d] || 0) + 1; });
   B.nd = Object.keys(good).filter(function (d) { return good[d] >= 12; }).length;
   if (R.length < 24 || !B.nd) { B.day = day; return; }
   const last = bxTank_(s, R.slice(-60)); bxSkip_(B.p, last); const e = bxErr12_(B.p, last, last.length - 24); if (e[1]) B.err = (B.err || []).concat([[day, Math.round(e[0] * 1000) / 1000, e[1]]]).slice(-14);
@@ -3373,7 +3383,7 @@ function boxTick_() {
         }
         if (past.length) heavy = bxNight_(H, s, n, w, past, today, places[H.id]);
         else if (n.v !== 2) heavy = bxClean_(H, s, n, today);
-        else if (on && w.src === 'om' && n.fill && w.at > (n.fillAt || 0)) { bxFill_(H, n, w); heavy = true; }
+        else if (on && n.fill && w.x && w.x.at > (n.fillAt || 0)) { bxFill_(H, n, w); heavy = true; }
         else if (on) {
           const pc = readPrices_(H.area);
           if (H.pumpMode !== 'cool' && H.mode !== 'manual' && n.plan !== today && !(n.planNext > now) && hasTomorrow_(pc, now)) {
@@ -3408,10 +3418,10 @@ function bxFill_(H, n, w) {
   for (let ym = n.fill.slice(0, 7); ym <= today.slice(0, 7); ym = dayAdd_(ym + '-28', 5).slice(0, 7)) {
     if (!bxStore_().getProperty('hb_' + H.id + '_' + ym)) continue;
     const m = bxMonth_(H.id, ym); let ch = 0;
-    for (let i = 0; i < m.n; i++) { if (m.k[i] === '-' || (m.u[i] !== null && m.s[i] !== null)) continue; const x = bxWx_(w, H.id, m.h0 + i); if (!x) { left++; continue; } if (m.u[i] === null) m.u[i] = Math.round(x.to * 10); if (m.s[i] === null && x.so !== null) m.s[i] = Math.round(x.so * 100); ch++; }
+    for (let i = 0; i < m.n; i++) { if (m.k[i] === '-' || (m.u[i] !== null && m.s[i] !== null)) continue; const x = bxWx_(w, H.id, m.h0 + i); if (!x) { left++; continue; } if (m.u[i] === null) m.u[i] = Math.round(x.to * 10); if (m.s[i] === null) { if (x.so !== null) m.s[i] = Math.round(x.so * 100); else left++; } ch++; }
     if (ch) bxMonthPut_(H.id, ym, m);
   }
-  n.fillAt = w.at; if (!left || dayDiff_(n.fill, today) > 30) { delete n.fill; delete n.fillAt; }
+  n.fillAt = w.x.at; if (!left || dayDiff_(n.fill, today) > 30) { delete n.fill; delete n.fillAt; }
 }
 function bxBox_(H, s) {
   const B = bxGet_('hb_' + H.id + '_b', null) || { p: Object.assign({}, BX_TYP_), sch: {}, err: [], nd: 0 };
@@ -3422,9 +3432,11 @@ function bxBox_(H, s) {
 }
 /** Äldsta färdiga dygnet flyttas till månaden, jämförs och används till inlärningen. Saknas vädret väntar det i upp till 3 dygn. */
 function bxNight_(H, s, n, w, past, today, place) {
-  const d = dayKey_(past[0][0] * HOUR_), rows = past.filter(function (r) { return dayKey_(r[0] * HOUR_) === d; }), hrs = dayHours_(d).map(function (ms) { return Math.round(ms / HOUR_); });
+  const d = dayKey_(past[0][0] * HOUR_), now = Date.now(), rows = past.filter(function (r) { return dayKey_(r[0] * HOUR_) === d; }), hrs = dayHours_(d).map(function (ms) { return Math.round(ms / HOUR_); });
   const wx = {}; hrs.forEach(function (h) { wx[h] = bxWx_(w, H.id, h); });
   if (hrs.some(function (h) { return !wx[h]; }) && dayDiff_(d, today) <= 3) return false;
+  // Nattens hämtning ger gårdagens sol: vänta på den, som längst till kl. 05.
+  if (dayDiff_(d, today) === 1 && now < wxNight_(now)[1] && (w.x || {}).day !== today) return false;
   const byR = {}; rows.forEach(function (r) { byR[r[0]] = r; });
   bxAdd_(H.id, rows.map(function (r) { const x = wx[r[0]]; return r.concat(x ? [Math.round(x.to * 10), x.so === null ? null : Math.round(x.so * 100)] : [null, null]); }));
   n.rows = n.rows.filter(function (r) { return dayKey_(r[0] * HOUR_) !== d; }); if (!n.fill && hrs.some(function (h) { return byR[h] && (!wx[h] || wx[h].so === null); })) n.fill = d; bxNowPut_(H.id, n);   // sparat i månaden: får inte läggas in två gånger om resten går fel
@@ -3462,9 +3474,8 @@ function boxView_(H) {
   if (n && !placed) out.notes.push('Platsen saknas i Sensibo. Fyll i ort nedan, annars kan lådan inte räkna.');
   const w = bxGet_('hb_wx', null);
   if (placed && w) {
-    const old = now - (w.at || 0) > 6 * HOUR_; out.src = !w.at ? '' : w.src === 'smhi' ? 'SMHI' : 'Open-Meteo';
-    if (w.err && w.src === 'smhi' && !old) out.notes.push('Vädret kommer från SMHI just nu, eftersom Open-Meteo inte svarar. Sol som saknas fylls i senare.');
-    else if (w.err && old) out.notes.push('Väder saknas just nu. ' + w.err + (w.err2 ? '. ' + w.err2 : '') + '. Nytt försök görs automatiskt.');
+    out.src = !w.at ? '' : w.x ? 'båda' : w.src === 'smhi' ? 'SMHI' : 'Open-Meteo';
+    if (!bxWx_(w, H.id, Math.floor(now / HOUR_))) out.notes.push('Väder saknas just nu. ' + (w.err ? w.err + (w.err2 ? '. ' + w.err2 : '') + '. ' : '') + 'Nytt försök görs automatiskt.');
   }
   out.pause = H.mode === 'manual' && !!bxSeason_(today); out.rest = !bxSeason_(today); out.cool = H.pumpMode === 'cool';
   if (n && n.err && placed && !/saknas/.test(n.err)) out.notes.push('Senaste räkningen gick inte: ' + n.err + '. Nytt försök görs automatiskt.');
@@ -4354,7 +4365,8 @@ function boxHtml() {
       '<p class="mut small">Senast: ' + (B.spans || []).slice(0, 6).map(function (x) { return esc(dDay(dayK(x[0] * 36e5))) + ' ' + hh(x[0] * 36e5) + '–' + hh((x[0] + x[1]) * 36e5) + ' (' + { off: 'pumpen av', away: 'Borta/Av', gone: 'mätning saknas', wx: 'väder saknas', hot: 'varmare', cold: 'kallare', man: 'manuellt läge', wait: 'efter manuellt läge', sun: 'soldata saknas' }[x[2]] + ')'; }).join(', ') + '</p></details>';
   }
   if (B.saved) h += '<p class="mut small">Historik sparas varje timme 1 september–31 maj' + (B.since ? ', hittills från ' + esc(dFmt(B.since, { day: 'numeric', month: 'long', year: 'numeric' })) : '') + '.' + (B.saved.size ? ' Tar ' + Math.max(1, Math.round(B.saved.size / 1000)) + ' kB av 500.' : '') + '</p>';
-  if (B.src) h += '<p class="mut small">Väder från ' + (B.src === 'SMHI' ? '<a href="https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning" target="_blank">SMHI</a>, bearbetat' : '<a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>') + ' (CC BY 4.0).</p>';
+  var sm = '<a href="https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning" target="_blank">SMHI</a>, bearbetat', om = '<a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>';
+  if (B.src) h += '<p class="mut small">Väder från ' + (B.src === 'SMHI' ? sm : B.src === 'båda' ? sm + ', och ' + om : om) + ' (CC BY 4.0).</p>';
   h += '<button class="sec full" onclick="boxOpen()">' + (BOX.open ? 'Stäng inställningar' : 'Lådans inställningar') + '</button>' + (BOX.open ? boxForm() : '');
   return h;
 }
@@ -4867,6 +4879,7 @@ function fc3Cards(fc) {
     (fc.fileErr ? ' Startfilen gick inte att hämta (' + esc(fc.fileErr) + ').' : '') + ' Nytt försök görs automatiskt.</p></div>';
   var x = modelsTxt(fc);
   if (fc.wxNote) x += '<div class="banner" style="margin:10px 0 0">' + esc(fc.wxNote) + '</div>';
+  else if (fc.wxAt) x += '<p class="mut small" style="margin:8px 0 0">Väder från ' + esc(fc.wxAt.indexOf(' ') > 0 ? fc.wxAt.replace(' ', ' kl. ') : 'kl. ' + fc.wxAt) + '</p>';
   var bi = (fc.bias || {}).s || (fc.bias || {}).b;
   if (bi) x += biasTxt(bi[0], 'dygn 1, senaste ' + bi[1] + ' dygnen, ' + (fc.bias.s ? 'skarpt' : 'testat bakåt'));
   if (fc.cheapDay) {

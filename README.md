@@ -178,7 +178,7 @@ Historiken ligger i `app/fc4_se3.json` (elpriser från elprisetjustnu.se, väder
 8bitcat Elprisprognos, CC BY 4.0) och läses in en gång. `app/fc3_se3.json` och
 `app/fc_se3.json` finns kvar för äldre versioner.
 
-**Gammalt väder (från 2.9.2):** är vädret äldre än 24 timmar räknar den sammanvägda bara med modell 3 och 4. Saknas båda används
+**Gammalt väder (från 2.9.2):** är vädret äldre än 36 timmar (24 före 2.9.4) räknar den sammanvägda bara med modell 3 och 4. Saknas båda används
 modell 1 och 2 med det gamla vädret och en tydlig varning. När nytt väder kommer är alla med igen. Rutorna i Elpris (och från 2.9.3
 svarta lådan i Historik) går att fälla ihop, och varje inloggad telefon minns vilka som är öppna.
 
@@ -199,8 +199,8 @@ Fliken **Historik** visar innetemperatur, inställd temperatur och elpris för s
 
 1 september–31 maj sparas varje timme per hus: innetemperatur, utetemperatur, sol, inställd temperatur, pump på/av och vad
 som styrde. Den här och förra säsongen sparas per timme, äldre som dygnsvärden. Allt ligger komprimerat i användarens egna
-egenskaper i Google (ungefär 3 kB per hus och månad). Väder kommer från Open-Meteo.com (CC BY 4.0), ett anrop för alla hus
-och högst 8 per dygn. Platsen hämtas från Sensibo eller från orten i lådans inställningar och avrundas till två decimaler.
+egenskaper i Google (ungefär 3 kB per hus och månad). Utetemperaturen kommer från SMHI var 3:e timme
+per hus och solen från Open-Meteo.com en gång per natt, ett anrop för alla hus (båda CC BY 4.0). Platsen hämtas från Sensibo eller från orten i lådans inställningar och avrundas till två decimaler.
 
 ### Svarta lådan (från 2.9.0)
 
@@ -235,9 +235,10 @@ och ett nytt mejl när problemet är löst. Mejlen skickas från ditt eget Gmail
   ett vanligt dygn står startvärdet kvar. Test i 6 simulerade hus (500 liter, eldning 5–6 dagar i veckan, 35 dygn):
   värmebehovet blev 4–26 % fel, besparingen i läge 2 inom 25 % bara i 3 av 6 hus (som mest 15 kr fel). Därför står kortet
   alltid på **Osäkert** för hus med tank.
-- **Reserv för vädret:** nekar Open-Meteo hämtas utetemperaturen från [SMHI:s öppna prognos SNOW1gv1](https://opendata.smhi.se/metfcst/snow1gv1/introduction)
+- **Vädret (från 2.9.4):** utetemperaturen hämtas från [SMHI:s öppna prognos SNOW1gv1](https://opendata.smhi.se/metfcst/snow1gv1/introduction)
   ([villkor, CC BY 4.0](https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning)), bearbetad: glesare steg fylls ut till varje timme.
-  Bara lådan använder den, högst 8 omgångar per dygn. Sol och gångna timmar som saknas lämnas tomma och fylls i när Open-Meteo svarar igen.
+  Gångna timmar behåller värdet från den senaste hämtningen. Solen, och temperatur för timmar som SMHI saknar, hämtas från Open-Meteo
+  mellan kl. 01:20 och 05. Timmar där solen saknas används inte till inlärning och fylls i när Open-Meteo svarar.
 
 ## Säkerhet
 
@@ -261,8 +262,8 @@ Kör sedan `setup` igen för att få en ny installationskod. Övriga inställnin
 ## Kvoter och data
 
 288 körningar per dygn (var 5:e minut) med ett anrop till Sensibo per hus, plus normalt ett anrop till
-elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (SE3: ett gemensamt anrop för 12 orter; högst 16 per dygn, även nekade;
-nekas anropet används sparat väder och nya försök görs var 30:e minut, och var 120:e minut efter fyra nekade i rad). För SE3 hämtas också den
+elprisetjustnu.se per elområde och dygn, och ett anrop var 3:e timme till Open-Meteo per elområde (SE3: ett gemensamt anrop för 12 orter; högst 16 per dygn, även nekade,
+och alltid ett kl. 01:20 då Open-Meteo oftast svarar; nekas det görs nya försök var 30:e minut till kl. 05, annars var 3:e timme). För SE3 hämtas också den
 öppna prognosen från 10:45, högst en gång i timmen tills dagens finns och högst 8 försök per dygn. Det blir cirka 600 av 20 000 tillåtna UrlFetch per dygn med två hus. Varje körning packar upp den sparade appen
 (en bråkdel av en sekund), så triggertiden blir runt 5–15 minuter av 90. GitHub anropas en gång per natt
 (bara den lilla versionsfilen) och när du trycker på Uppdatera.
